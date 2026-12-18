@@ -129,7 +129,8 @@
           <el-input-number
             v-else-if="item.type === 'number'"
             v-model="form[item.prop]"
-            :min="0"
+            :min="item.min ?? 0"
+            :precision="item.precision"
             :disabled="item.disabled || item.disabledOn === mode"
             style="width: 100%"
           />

@@ -43,11 +43,29 @@ const searchItems = [
 
 const formItems = [
   { prop: 'name', label: '等级名称', required: true, placeholder: '租户内唯一，如 普通会员' },
-  { prop: 'level', label: '等级值', type: 'number', required: true, placeholder: '租户内唯一，≥1，小值低级' },
-  { prop: 'experience', label: '经验阈值', type: 'number', placeholder: '纯维护列（MVP 无经验值体系）' },
+  {
+    prop: 'level',
+    label: '等级值',
+    type: 'number',
+    required: true,
+    min: 1,
+    precision: 0,
+    placeholder: '租户内唯一，≥1，小值低级',
+  },
+  {
+    prop: 'experience',
+    label: '经验阈值',
+    type: 'number',
+    min: 0,
+    precision: 0,
+    placeholder: '纯维护列（MVP 无经验值体系）',
+  },
   { prop: 'status', label: '状态', type: 'radio', options: statusOptions },
   { prop: 'remark', label: '备注', type: 'textarea' },
 ]
+
+// 等级值下限 1：新增默认值取 1（避免 ProTable 数字默认 0 低于下限）。
+const defaultForm = { level: 1, experience: 0 }
 
 const api = { page: pageLevels, create: createLevel, update: updateLevel, remove: deleteLevel }
 </script>
