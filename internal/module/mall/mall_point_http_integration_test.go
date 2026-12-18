@@ -343,10 +343,23 @@ func TestIntegrationPointConfig(t *testing.T) {
 		t.Fatalf("更新后应 pointPerYuan=5，实际 %d", got)
 	}
 
-	// 负数 400（≥0 校验）；0 合法（0 = 支付不入账）。
+	// 负数与超上界 400（PR #184 审查 P3：上界 MaxPointPerYuan=1000，文案点名值时域）；
+	// 上界 1000 合法可保存回读，0 合法（0 = 支付不入账）。
 	status, api = env.Request(t, http.MethodPut, "/mall/point-config", adminToken, map[string]any{"pointPerYuan": -1})
 	if status != http.StatusBadRequest || api.Code != 400 {
 		t.Fatalf("pointPerYuan=-1：HTTP %d code %d，期望 400", status, api.Code)
+	}
+	status, api = env.Request(t, http.MethodPut, "/mall/point-config", adminToken, map[string]any{"pointPerYuan": 1001})
+	if status != http.StatusBadRequest || !strings.Contains(api.Msg, "1001") || !strings.Contains(api.Msg, "1000") {
+		t.Fatalf("pointPerYuan=1001 应 400 且文案点名值与上界，实际 HTTP %d code %d msg %q",
+			status, api.Code, api.Msg)
+	}
+	status, api = env.Request(t, http.MethodPut, "/mall/point-config", adminToken, map[string]any{"pointPerYuan": 1000})
+	mustOK(t, "pointPerYuan=1000 上界保存", status, api)
+	status, api = env.Request(t, http.MethodGet, "/mall/point-config", adminToken, nil)
+	mustOK(t, "pointPerYuan 上界回读", status, api)
+	if got := int(parseJSON(t, string(api.Data))["pointPerYuan"].(float64)); got != 1000 {
+		t.Fatalf("回读 pointPerYuan 应为 1000，实际 %d", got)
 	}
 	status, api = env.Request(t, http.MethodPut, "/mall/point-config", adminToken, map[string]any{"pointPerYuan": 0})
 	mustOK(t, "pointPerYuan=0 合法", status, api)

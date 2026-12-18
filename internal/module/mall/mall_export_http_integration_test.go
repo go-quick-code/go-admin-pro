@@ -313,6 +313,12 @@ func TestIntegrationTradeOrderExportExcel(t *testing.T) {
 		t.Fatalf("下单时间应按业务时区 yyyy-MM-dd HH:mm:ss 输出，实际 %q", mallColumn(t, "订单导出", paidRow, header, "下单时间"))
 	}
 
+	// 非法状态过滤 400：文案含非法值与五态枚举（PR #184 审查 P3）。
+	status, api := env.Request(t, http.MethodGet, "/mall/trade/order/export-excel?status=99", admin, nil)
+	if status != http.StatusBadRequest || !strings.Contains(api.Msg, "99") || !strings.Contains(api.Msg, "0 待支付") {
+		t.Fatalf("订单导出非法状态过滤应 400 且文案含 99 与枚举，实际 HTTP %d code %d msg %q",
+			status, api.Code, api.Msg)
+	}
 	// 筛选联动（复用管理端订单筛选口径）：状态过滤 1 行；编号模糊命中已支付单。
 	_, rows = mallExportRows(t, env, admin, "/mall/trade/order/export-excel?status=0")
 	if len(rows) != 1 {

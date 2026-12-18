@@ -165,7 +165,8 @@ func (h *Handler) RegisterPublic(rg *gin.RouterGroup) {
 
 	// 交易（issue #179，spec §4）：结算试算/创建订单/我的订单分页/详情/取消/
 	// 我的积分流水。发起支付（内部转 pay，issue #181 T8）：pay 侧错误透传，
-	// mock 渠道返回待支付参数、wallet 渠道同步成功。
+	// mock 渠道内自动回调（返回最终已支付状态 status=10；wallet 预留且当前
+	// 未绑定即 409）。
 	trade := tokenGroup.Group("/trade")
 	trade.GET("/settlement", h.AppSettlement)
 	trade.POST("/order", h.AppCreateOrder)

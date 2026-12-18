@@ -1,6 +1,9 @@
 package service
 
 import (
+	"errors"
+	"fmt"
+
 	"github.com/go-quick-code/go-admin-pro/internal/module/mall/model"
 	"github.com/go-quick-code/go-admin-pro/internal/pkg/money"
 	"github.com/go-quick-code/go-admin-pro/internal/pkg/xerr"
@@ -56,15 +59,23 @@ func IsTerminalOrderStatus(status int8) bool {
 }
 
 // ValidateOrderItemCount 校验购买/加购数量：正整数且 ≤ MaxOrderItemCount
-// （400，文案点名数量字段与合法范围）。
+// （400，文案点名非法数量值与合法范围 1-999）。
 func ValidateOrderItemCount(count int) error {
 	if count <= 0 {
-		return xerr.BadRequest("数量必须为正整数")
+		return xerr.BadRequest(fmt.Sprintf("数量 %d 不合法：期望 1-%d 的正整数", count, MaxOrderItemCount))
 	}
 	if count > MaxOrderItemCount {
-		return xerr.BadRequest("数量不能超过 999")
+		return xerr.BadRequest(fmt.Sprintf("数量 %d 不合法：超过上限，期望 1-%d 的正整数", count, MaxOrderItemCount))
 	}
 	return nil
+}
+
+// orderStatusFilterError 订单状态过滤值非法（C 端分页/管理端分页/订单导出
+// 三处共用）的 400 文案：点名传入值与五态合法枚举。
+func orderStatusFilterError(status int8) error {
+	return xerr.BadRequest(fmt.Sprintf(
+		"订单状态过滤值 %d 不合法：期望 0 待支付 / 10 已支付 / 20 已完成 / 30 已取消 / 40 已关闭",
+		status))
 }
 
 // OrderItemLine 是金额试算的最小明细（下单/试算共用：现价 × 数量）。
@@ -73,10 +84,11 @@ type OrderItemLine struct {
 	Count int
 }
 
-// OrderItemSubtotal 订单项小计：subtotal = price × count（Money 分值整数乘，
-// 无浮点；count 已过 ValidateOrderItemCount 正整数校验）。
-func OrderItemSubtotal(price money.Money, count int) money.Money {
-	return money.FromCents(price.Cents() * int64(count))
+// OrderItemSubtotal 订单项小计：subtotal = price × count（走 money.Money.Mul，
+// 128 位中间量防溢出 + decimal(12,2) 范围校验，ADR 0007；count 已过
+// ValidateOrderItemCount 正整数校验）。越出范围返回 money.ErrOutOfRange。
+func OrderItemSubtotal(price money.Money, count int) (money.Money, error) {
+	return price.Mul(int64(count))
 }
 
 // OrderAmounts 是订单金额三列的试算结果（落库与结算页展示共用同一口径）。
@@ -92,22 +104,43 @@ type OrderAmounts struct {
 // 金额不采纳）：item_money = Σ subtotal；pay_money = item_money −
 // discount_money + postage；total_quantity = Σ count。MVP 的 discount/postage
 // 恒 0（spec §7 裁决 8）由调用方传零值落列，公式一般性不随票翻工。
-func ComputeOrderAmount(items []OrderItemLine, discount, postage money.Money) OrderAmounts {
-	var (
-		totalQty  int
-		itemCents int64
-	)
+// 全程走 Money.Mul/Add/Sub：任一步越出 decimal(12,2) 返回 ErrOutOfRange。
+func ComputeOrderAmount(items []OrderItemLine, discount, postage money.Money) (OrderAmounts, error) {
+	var totalQty int
+	itemMoney := money.FromCents(0)
 	for _, it := range items {
 		totalQty += it.Count
-		itemCents += OrderItemSubtotal(it.Price, it.Count).Cents()
+		subtotal, err := OrderItemSubtotal(it.Price, it.Count)
+		if err != nil {
+			return OrderAmounts{}, err
+		}
+		itemMoney, err = itemMoney.Add(subtotal)
+		if err != nil {
+			return OrderAmounts{}, err
+		}
 	}
-	itemMoney := money.FromCents(itemCents)
-	payCents := itemCents - discount.Cents() + postage.Cents()
+	payMoney, err := itemMoney.Sub(discount)
+	if err != nil {
+		return OrderAmounts{}, err
+	}
+	payMoney, err = payMoney.Add(postage)
+	if err != nil {
+		return OrderAmounts{}, err
+	}
 	return OrderAmounts{
 		TotalQuantity: totalQty,
 		ItemMoney:     itemMoney,
 		DiscountMoney: discount,
 		Postage:       postage,
-		PayMoney:      money.FromCents(payCents),
+		PayMoney:      payMoney,
+	}, nil
+}
+
+// orderAmountError 把金额试算的 ErrOutOfRange 翻译为 400 中文文案（ADR 0007
+// 范围保护；CODING_STANDARDS 文案说清越界字段与期望上限，不暴露内部实现）。
+func orderAmountError(err error) error {
+	if errors.Is(err, money.ErrOutOfRange) {
+		return xerr.BadRequest("订单金额超出上限：单价 × 数量或合计金额不得超过 9999999999.99")
 	}
+	return err
 }

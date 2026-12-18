@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"time"
 
@@ -40,7 +41,7 @@ func (s *Service) AdminPageOrders(ctx context.Context, req *dto.AdminOrderPageRe
 	var status *int8
 	if req.Status != nil {
 		if !model.IsTradeOrderStatus(*req.Status) {
-			return nil, 0, xerr.BadRequest("非法的订单状态过滤值")
+			return nil, 0, orderStatusFilterError(*req.Status)
 		}
 		status = req.Status
 	}
@@ -61,8 +62,8 @@ func (s *Service) AdminPageOrders(ctx context.Context, req *dto.AdminOrderPageRe
 
 // parseOrderTimeRange 解析下单时间范围入参（两端均可空；按业务时区解释；
 // end 为纯日期（YYYY-MM-DD）按「含当日」语义外推到次日 0 点——repo 上界
-// 谓词 < 排他。非法格式 400，文案点名开始/结束时间）。照 erp
-// parseDocTimeRange 先例的紧凑版（mall 无其他消费点，不抽公共包）。
+// 谓词 < 排他。非法格式 400，文案点名字段、非法值与支持的全部 layouts）。
+// 照 erp parseDocTimeRange 先例的紧凑版（mall 无其他消费点，不抽公共包）。
 func (s *Service) parseOrderTimeRange(start, end string) (*time.Time, *time.Time, error) {
 	loc := s.businessLocation()
 	parse := func(v, field string) (*time.Time, error) {
@@ -71,7 +72,8 @@ func (s *Service) parseOrderTimeRange(start, end string) (*time.Time, *time.Time
 				return &t, nil
 			}
 		}
-		return nil, xerr.BadRequest(field + "格式错误：" + v)
+		return nil, xerr.BadRequest(fmt.Sprintf("%s %q 格式错误：期望 %s",
+			field, v, strings.Join(tradeTimeLayouts, "、")))
 	}
 	var begin, endTime *time.Time
 	if v := strings.TrimSpace(start); v != "" {

@@ -329,10 +329,20 @@ func TestIntegrationTradeAdminPageFilters(t *testing.T) {
 	if len(paidList) != 1 || int64(paidList[0]["id"].(float64)) != paidB.ID {
 		t.Fatalf("status=10 应恰已支付单：%s", paidList)
 	}
-	// 非法状态过滤 400（五态枚举校验）。
-	status, _ := env.Request(t, http.MethodGet, "/mall/trade/order/page?pageNo=1&pageSize=10&status=99", adminToken, nil)
+	// 非法状态过滤 400（五态枚举校验；PR #184 审查 P3 文案含非法值与枚举）。
+	status, api := env.Request(t, http.MethodGet, "/mall/trade/order/page?pageNo=1&pageSize=10&status=99", adminToken, nil)
+	if status != http.StatusBadRequest || !strings.Contains(api.Msg, "99") || !strings.Contains(api.Msg, "0 待支付") {
+		t.Fatalf("非法状态过滤应 400 且文案含 99 与枚举，实际 HTTP %d code %d msg %q", status, api.Code, api.Msg)
+	}
+	// 非法时间格式 400：文案列出声明的全部 layouts（含 T 分隔与纯日期）。
+	status, api = env.Request(t, http.MethodGet, "/mall/trade/order/page?pageNo=1&pageSize=10&startTime=bad", adminToken, nil)
 	if status != http.StatusBadRequest {
-		t.Fatalf("非法状态过滤应 400，实际 HTTP %d", status)
+		t.Fatalf("非法开始时间应 400，实际 HTTP %d code %d msg %q", status, api.Code, api.Msg)
+	}
+	for _, want := range []string{"bad", "2006-01-02 15:04:05", "2006-01-02T15:04:05", "2006-01-02"} {
+		if !strings.Contains(api.Msg, want) {
+			t.Fatalf("时间格式错误文案 %q 应含 %q", api.Msg, want)
+		}
 	}
 
 	// 编号模糊：完整单号唯一命中；SO 日期键前缀命中全部三单。

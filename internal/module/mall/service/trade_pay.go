@@ -3,7 +3,9 @@ package service
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
+	"math"
 	"strings"
 
 	"github.com/go-quick-code/go-admin-pro/internal/module/mall/dto"
@@ -13,6 +15,7 @@ import (
 	paymodel "github.com/go-quick-code/go-admin-pro/internal/module/pay/model"
 	payrepo "github.com/go-quick-code/go-admin-pro/internal/module/pay/repository"
 	payservice "github.com/go-quick-code/go-admin-pro/internal/module/pay/service"
+	"github.com/go-quick-code/go-admin-pro/internal/module/pay/service/channel"
 	"github.com/go-quick-code/go-admin-pro/internal/pkg/authn"
 	"github.com/go-quick-code/go-admin-pro/internal/pkg/money"
 	"github.com/go-quick-code/go-admin-pro/internal/pkg/tenant"
@@ -31,9 +34,11 @@ import (
 //     （SO）幂等——同号撞键时 pay 快路径返回原单，mall 不重复建单；挂单
 //     失败订单留待支付，C 端重试发起支付时补建。
 //  2. C 端发起支付（AppPayOrder）：委托主体复用/补建 pay 单后转
-//     paySvc.SubmitOrder，wallet 渠道同步扣款成功即支付成功（联动 handler
-//     同事务置单），mock 渠道停在待支付等回调（集成测试照 pay demo 回调
-//     手法触发）。
+//     paySvc.SubmitOrder；wallet 渠道同步扣款成功即支付成功（联动 handler
+//     同事务置单）；mock 渠道提交后仍在待支付时，端点内以同一委托会员 ctx
+//     调 paySvc.MockNotifyOrder 自动回调（spec §4「mock 渠道自动回调」），
+//     完成后返回最终状态 10。pay 的 /pay/mock/notify 仍在受保护组（系统
+//     JWT），会员令牌进不去。
 //  3. 支付成功联动（HandlePaySuccess，app.go 装配期
 //     paySvc.SetOrderSuccessHandler 注册）：与 pay 订单认领同一事务内置
 //     mall 订单 10 已支付 + pay 四列 + 积分按实付入账（唯一入账入口的事务
@@ -47,7 +52,9 @@ import (
 // pay 单」的反向调用（pay 侧零改动约束下无作废入口）。
 
 // MallPayAppKey 是 mall 挂单应用的 app_key（种子 seedMallPayApp 预置
-// app_key=mall，绑定 mock/wallet）。同一常量两处消费：建单定位应用 +
+// app_key=mall，只绑定 mock；wallet 绑定行预留不落行——run-11 安全审计 C1
+// 止血，根因（pay user_type 三元组改造）待 follow-up，见 spec §7 裁决 9）。
+// 同一常量两处消费：建单定位应用 +
 // 种子写入，改值需两处同步（无独立配置项——MVP 固定应用语义，照
 // payservice.DefaultRechargeAppKey 的缺省口径）。
 const MallPayAppKey = "mall"
@@ -106,9 +113,11 @@ func (s *Service) linkPayOrderAfterCreate(ctx context.Context, tenantID, userID 
 // ---------- C 端发起支付（POST /mall/app/trade/order/:id/pay） ----------
 
 // AppPayOrder 会员对待支付订单发起支付（issue #181）：校验订单归属与状态 →
-// 委托主体建单/复用 pay 单 → paySvc.SubmitOrder 转发起。pay 侧错误原样
-// 透传（wallet 余额不足 409、订单过期 409 等文案可区分，C 端收银台据此
-// 提示）。
+// 委托主体建单/复用 pay 单（复用单须仍待支付且未过期；已关闭/过期则关单
+// 回补库存并 409 提示重新下单）→ paySvc.SubmitOrder 转发起；mock 渠道在
+// SubmitOrder 仍待支付时以同一委托会员 ctx 自动调 MockNotifyOrder（spec §4
+// 「mock 渠道自动回调」），返回最终状态 10。pay 侧错误原样透传（wallet 余额
+// 不足 409、订单过期 409 等文案可区分，C 端收银台据此提示）。
 //
 // 委托主体（主会话裁决）：pay 的 CreateOrder/SubmitOrder 都要求 authn.From
 // 的 system 主体（UserID>0），而 mall C 端是会员——以 memberID 构造
@@ -161,6 +170,26 @@ func (s *Service) AppPayOrder(ctx context.Context, memberID, orderID int64, req 
 	if err != nil {
 		return nil, err
 	}
+	// 复用校验（PR #184 审查 P2）：pay CreateOrder 幂等快路径对同号返回任意
+	// 状态的原单。口径与窗口：
+	//   - pay 单已关闭（30）：该 pay 单不可能再收款 → 同事务关闭 mall 订单
+	//     （0→40，close_reason 注明支付单已关闭）+ 回补库存，返回 409 提示
+	//     重新下单；
+	//   - pay 单已过 ExpireTime（创建后 2 小时，pay orderExpireDuration，与
+	//     pay SubmitOrder 过期判定同一谓词）：同样不再 Submit，按无效支付单
+	//     收口关单 + 回补库存 + 409 提示重新下单（否则 mall 订单卡在待支付
+	//     且库存被占用，直到 mall 超时关单 job 跑到）；
+	//   - pay 单成功/已退款（异常态，资金面由 pay/人工收口）：不自动关单，
+	//     返回明确 409 不可支付。
+	if payOrder.Status == paymodel.OrderStatusClosed {
+		return nil, s.closeOrderForInvalidPay(ctx, tenantID, order.ID, "支付单已关闭")
+	}
+	if payOrder.Status != paymodel.OrderStatusPending {
+		return nil, xerr.Conflict(payOrderStatusMessage(payOrder.Status))
+	}
+	if payOrder.ExpireTime != nil && s.businessNow().After(*payOrder.ExpireTime) {
+		return nil, s.closeOrderForInvalidPay(ctx, tenantID, order.ID, "支付单已过期")
+	}
 	// payOrderId 记回（首建链路）：mall 订单与 pay 单不同事务（两段式裁决
 	// ——pay 建单失败订单留待支付无支付单，C 端重试发起支付时补建；此处
 	// UPDATE 只补 pay_order_id=0 的首次绑定，不覆盖）。已记录但 pay 单号
@@ -172,7 +201,8 @@ func (s *Service) AppPayOrder(ctx context.Context, memberID, orderID int64, req 
 	}
 	// 发起支付：wallet 渠道同事务扣款成功即支付成功（联动 handler 在同一
 	// pay 事务内置 mall 订单已支付——SubmitOrder 返回即已联动完成）；mock
-	// 渠道停在待支付等回调。
+	// 渠道 SubmitOrder 停在待支付，下方以同一委托会员 ctx 自动触发模拟
+	// 回调（spec §4「mock 渠道自动回调」）。
 	submit, err := s.paySvc.SubmitOrder(payCtx, &paydto.OrderSubmitReq{
 		OrderID:     payOrder.ID,
 		ChannelCode: channelCode,
@@ -180,12 +210,31 @@ func (s *Service) AppPayOrder(ctx context.Context, memberID, orderID int64, req 
 	if err != nil {
 		return nil, err
 	}
+	finalStatus := submit.Status
+	if channelCode == channel.CodeMock && submit.Status == paymodel.OrderStatusPending {
+		// mock 自动回调：委托会员 ctx 与建单/发起同源——pay_order.user_id 即
+		// memberID，MockNotifyOrder 的本人校验（代他人 403）天然通过，租户
+		// 亦由同一 Principal 携带。失败（理论：并发状态变化/数据异常）不吞，
+		// 错误原样透传：SubmitOrder 已独立提交，pay 单/发起留待支付，mall
+		// 订单保持待支付，可重试或由超时关单收口。
+		notified, err := s.paySvc.MockNotifyOrder(payCtx, &paydto.MockNotifyReq{
+			OrderID: payOrder.ID,
+			Result:  "success",
+		})
+		if err != nil {
+			return nil, err
+		}
+		if notified == nil {
+			return nil, xerr.Internal(errors.New("mock 渠道自动回调后未返回支付单"))
+		}
+		finalStatus = notified.Status
+	}
 	return &dto.AppOrderPayResp{
 		PayOrderID:  payOrder.ID,
 		PayOrderNo:  payOrder.No,
 		ExtensionID: submit.ExtensionID,
 		ExtensionNo: submit.ExtensionNo,
-		Status:      submit.Status,
+		Status:      finalStatus,
 		DisplayMode: submit.DisplayMode,
 		Content:     submit.Content,
 	}, nil
@@ -199,6 +248,31 @@ func (s *Service) delegateMemberCtx(ctx context.Context, memberID, tenantID int6
 		TenantID: tenantID,
 		Username: "mall:member:" + mobile,
 	})
+}
+
+// closeOrderForInvalidPay 关闭已失效支付单对应的待支付 mall 订单并回补库存
+// （同事务），返回 409 提示重新下单。认领 0 行（并发状态变更）返回通用 409。
+func (s *Service) closeOrderForInvalidPay(ctx context.Context, tenantID, orderID int64, reason string) error {
+	closed, err := s.closePendingOrder(ctx, tenantID, orderID, reason, s.businessNow())
+	if err != nil {
+		return err
+	}
+	if closed == 0 {
+		return xerr.Conflict("订单状态已变更，请刷新后重试")
+	}
+	return xerr.Conflict(reason + "，订单已自动关闭，请重新下单")
+}
+
+// payOrderStatusMessage 复用到的非待支付 pay 单（非关闭分支）的 409 文案。
+func payOrderStatusMessage(status int8) string {
+	switch status {
+	case paymodel.OrderStatusSuccess:
+		return "支付单已支付，请刷新订单状态后重试"
+	case paymodel.OrderStatusRefunded:
+		return "支付单已退款，无法发起支付"
+	default:
+		return "支付单当前状态不可支付"
+	}
 }
 
 // orderPayConflictMessage 按当前状态给不可发起支付的 409 文案（对齐取消侧
@@ -322,7 +396,10 @@ func (s *Service) HandlePaySuccess(ctx context.Context, tx *payrepo.Repository, 
 	if err != nil {
 		return err
 	}
-	points := orderPayPoints(mallOrder.PayMoney, perYuan)
+	points, err := orderPayPoints(mallOrder.PayMoney, perYuan)
+	if err != nil {
+		return err
+	}
 	if points == 0 {
 		// 实付不足 1 元（或比例为 0）：无正变动可入账，跳过（入口拒绝 0
 		// 变动；订单联动已置已支付，不受影响）。
@@ -356,13 +433,24 @@ func (s *Service) pointPerYuanInTx(ctx context.Context, tx *mallrepo.Repository,
 // orderPayPoints 计算支付入账积分：实付金额整数元 × point_per_yuan（分位
 // 舍去，向零取整——积分是 int，负实付不可能出现：pay_money 服务端定为
 // item − discount + postage 的非负结果）。perYuan ≤ 0 或实付不足 1 元 → 0。
-func orderPayPoints(payMoney money.Money, perYuan int) int {
+// 乘法以 int64 计算并用除法防溢出，结果须落在积分列 int（signed 32-bit）
+// 上限内，越界返回 400（配置上界 MaxPointPerYuan 外，超大实付仍可能触发）。
+func orderPayPoints(payMoney money.Money, perYuan int) (int, error) {
 	if perYuan <= 0 {
-		return 0
+		return 0, nil
 	}
 	yuan := payMoney.Cents() / 100
 	if yuan <= 0 {
-		return 0
+		return 0, nil
 	}
-	return int(yuan) * perYuan
+	if int64(perYuan) > math.MaxInt64/yuan {
+		return 0, xerr.BadRequest(fmt.Sprintf("订单支付积分计算溢出：实付 %s 元 × %d 积分/元",
+			payMoney, perYuan))
+	}
+	points := yuan * int64(perYuan)
+	if points > math.MaxInt32 {
+		return 0, xerr.BadRequest(fmt.Sprintf("订单支付积分超出上限：实付 %s 元 × %d 积分/元 = %d，超过上限 %d",
+			payMoney, perYuan, points, int64(math.MaxInt32)))
+	}
+	return int(points), nil
 }

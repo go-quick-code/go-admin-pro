@@ -18,7 +18,7 @@ import (
 // internal/app（jobBindings 闭包调本入口，缺绑定拒启）。跨租户逐租户扫描
 // 与每租户结果聚合照 pay RunOrderTimeoutClose 形状（listEnabledTenants →
 // 逐租户执行 → 聚合 Closed，单租户失败记入 errs 不中断他租户）；每单关单
-// 与库存回补同事务（照取消回补形状：ClaimOrderTimeout 条件 UPDATE +
+// 与库存回补同事务（照取消回补形状：ClaimOrderClose 条件 UPDATE +
 // restoreOrderStock）。时间判定一律走 businessNow()（mall 时钟缝，issue
 // #179 T6 已落——本票只消费，拨钟测试的唯一拨点）。
 
@@ -66,14 +66,15 @@ func (s *Service) RunOrderTimeoutClose(ctx context.Context) (OrderTimeoutCloseRe
 	var errs []error
 	for _, id := range tenantIDs {
 		closed, err := s.closeTimeoutOrders(tenant.WithTenantID(ctx, id), id)
+		// 租户内部分订单已关单后个别失败：closed 照常累加，错误进汇总不丢。
+		result.Closed += closed
 		if err != nil {
 			errs = append(errs, fmt.Errorf("租户 %d 超时关单失败: %w", id, err))
 			continue
 		}
-		result.Closed += closed
 	}
 	if len(errs) > 0 {
-		return result, errs[0]
+		return result, errors.Join(errs...)
 	}
 	return result, nil
 }
@@ -102,7 +103,7 @@ func (s *Service) closeTimeoutOrders(ctx context.Context, tenantID int64) (int64
 	var closed int64
 	var errs []error
 	for i := range orders {
-		n, err := s.closeTimeoutOrder(ctx, tenantID, orders[i].ID, now)
+		n, err := s.closePendingOrder(ctx, tenantID, orders[i].ID, OrderTimeoutCloseReason, now)
 		if err != nil {
 			errs = append(errs, fmt.Errorf("订单 %d 超时关单失败: %w", orders[i].ID, err))
 			continue
@@ -110,18 +111,19 @@ func (s *Service) closeTimeoutOrders(ctx context.Context, tenantID int64) (int64
 		closed += n
 	}
 	if len(errs) > 0 {
-		return closed, errs[0]
+		return closed, errors.Join(errs...)
 	}
 	return closed, nil
 }
 
-// closeTimeoutOrder 认领关单一单（同事务：条件 UPDATE 0→40 落 close_time/
+// closePendingOrder 认领关单一单（同事务：条件 UPDATE 0→40 落 close_time/
 // close_reason + 按订单项回补库存，照取消回补「状态迁移与回补同事务、失败
-// 整体回滚」的收口）。认领 0 行（列出后已被并发改动）返回 0 且不回补。
-func (s *Service) closeTimeoutOrder(ctx context.Context, tenantID, orderID int64, now time.Time) (int64, error) {
+// 整体回滚」的收口）。超时关单与失效支付单关单共用（reason 由调用方定）。
+// 认领 0 行（列出/校验后已被并发改动）返回 0 且不回补。
+func (s *Service) closePendingOrder(ctx context.Context, tenantID, orderID int64, reason string, now time.Time) (int64, error) {
 	var closed int64
 	err := s.repo.Transaction(ctx, func(tx *mallrepo.Repository) error {
-		rows, err := tx.ClaimOrderTimeout(ctx, orderID, tenantID, OrderTimeoutCloseReason, now)
+		rows, err := tx.ClaimOrderClose(ctx, orderID, tenantID, reason, now)
 		if err != nil {
 			return err
 		}

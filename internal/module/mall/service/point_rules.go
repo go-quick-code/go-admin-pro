@@ -13,7 +13,7 @@ import (
 // docs/mall-mvp-spec.md §3.1/§3.4；照 member_rules.go 形状）：
 //   - biz_type ∈ 三类枚举（order_pay/order_cancel/admin_adjust）；
 //   - 变动积分非零（正入负出，0 无意义一律 400）；
-//   - point_per_yuan ≥ 0（0 = 支付不入账，合法配置）。
+//   - point_per_yuan ∈ [0, MaxPointPerYuan]（0 = 支付不入账，合法配置）。
 //
 // 余额不足（409）与会员不存在（404）不是纯函数可判——由 service 层在
 // 行锁内/存在性查询后翻译。
@@ -44,11 +44,18 @@ func ValidatePointRemark(remark string) error {
 	return nil
 }
 
-// ValidatePointPerYuan 校验积分配置：≥ 0（0 = 支付成功不入账，合法；
-// 负数无意义一律 400，spec §3.1「point_per_yuan int NOT NULL DEFAULT 1」）。
+// MaxPointPerYuan 是 point_per_yuan 的上界（每 1 元实付最多入账 1000 积分）：
+// 防异常配置导致积分/余额 int 列溢出与超发（PR #184 审查 P3）；0 仍表示
+// 支付不入账（合法配置）。
+const MaxPointPerYuan = 1000
+
+// ValidatePointPerYuan 校验积分配置：∈ [0, MaxPointPerYuan]（0 = 支付成功
+// 不入账，合法；负数无意义、超上界溢出风险，一律 400，spec §3.1
+// 「point_per_yuan int NOT NULL DEFAULT 1」）。
 func ValidatePointPerYuan(pointPerYuan int) error {
-	if pointPerYuan < 0 {
-		return xerr.BadRequest(fmt.Sprintf("point_per_yuan %d 不合法：应为 ≥0 的整数（0 = 支付不入账）", pointPerYuan))
+	if pointPerYuan < 0 || pointPerYuan > MaxPointPerYuan {
+		return xerr.BadRequest(fmt.Sprintf("point_per_yuan %d 不合法：应为 0-%d 的整数（0 = 支付不入账）",
+			pointPerYuan, MaxPointPerYuan))
 	}
 	return nil
 }

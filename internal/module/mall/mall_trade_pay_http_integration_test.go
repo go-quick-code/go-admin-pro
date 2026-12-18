@@ -2,16 +2,16 @@
 
 // mall 支付联动 HTTP 集成测试（issue #181，T8；docs/mall-mvp-spec.md §1
 // 第 4 条/§3.4/§6「支付联动（mock 回调 → 订单已支付 + 积分入账 + 库存已扣）」）：
-//   - mock 渠道全链：下单（断言 pay 单已建、merchant_order_id=SO 号、
-//     payOrderId 记回）→ 发起支付（pay 单幂等复用）→ 模拟回调成功（照 pay
-//     demo 回调测试手法——paySvc.MockNotifyOrder 服务入口，与 HTTP 端点同一
-//     代码路径）→ mall 订单 10 已支付 + pay 四列回填 + 积分按实付入账
-//     （point_per_yuan=1 默认，整数元）+ 库存已扣；
+//   - mock 渠道全链（真实 HTTP）：下单（断言 pay 单已建、merchant_order_id=
+//     SO 号、payOrderId 记回）→ 发起支付（pay 单幂等复用；mall 端点内部
+//     完成 SubmitOrder + MockNotifyOrder 自动回调，spec §4「mock 渠道自动
+//     回调」，响应即最终状态 status=10）→ mall 订单 10 已支付 + pay 四列
+//     回填 + 积分按实付入账（point_per_yuan=1 默认，整数元）+ 库存已扣 +
+//     pay 单 10 成功；/pay/mock/notify 在受保护组仍拒绝会员令牌（401）；
 //   - wallet 渠道对 mall 应用不可用（run-11 审计 C1 止血回归）：C 端对 mall
 //     订单发起 wallet 支付 409「应用未绑定该渠道」，同号 admin 域钱包余额
 //     分文不动（种子已止血：mall 应用只绑 mock）；
-//   - 发起支付幂等：重复发起同 pay 单（pay_order 恰 1 笔、extension 递增）；
-//   - 取消后发起支付 409 + 守卫回滚：取消后模拟支付成功回调 → 联动拒绝 →
+//   - 取消后发起支付 409 + 守卫回滚：取消后在途 pay 单的成功回调 → 联动拒绝 →
 //     整笔支付认领事务回滚（pay 单回未支付、积分无入账、mall 订单留已取消）
 //     ——残留待支付 pay 单由 pay 超时关单 job 收口（窗口分析见
 //     service/trade_pay.go HandlePaySuccess 守卫注释）；
@@ -26,6 +26,7 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+	"time"
 
 	mallmodel "github.com/go-quick-code/go-admin-pro/internal/module/mall/model"
 	mallservice "github.com/go-quick-code/go-admin-pro/internal/module/mall/service"
@@ -237,10 +238,11 @@ func TestIntegrationTradePayMockFullChain(t *testing.T) {
 		t.Fatalf("下单后 mall 订单应待支付，实际 %d", mallRow.Status)
 	}
 
-	// 发起支付（mock）：订单停在待支付等回调。
+	// 发起支付（mock）：mall 端点内部完成 SubmitOrder + MockNotifyOrder 自动
+	// 回调（spec §4「mock 渠道自动回调」），响应即最终状态 status=10。
 	submit := paySubmitOrderPay(t, env, memberToken, orderID, "mock", http.StatusOK)
-	if int8(submit["status"].(float64)) != 0 || submit["displayMode"] != "none" {
-		t.Fatalf("mock 发起后应 status=0 displayMode=none：%s", submit)
+	if int8(submit["status"].(float64)) != mallmodel.TradeOrderStatusPaid {
+		t.Fatalf("mock 自动回调后应 status=10（已支付）：%s", submit)
 	}
 	if int64(submit["payOrderId"].(float64)) != payOrder.ID {
 		t.Fatalf("发起支付应复用下单挂的 pay 单 %d，实际 %v", payOrder.ID, submit["payOrderId"])
@@ -248,16 +250,19 @@ func TestIntegrationTradePayMockFullChain(t *testing.T) {
 	if payCountPayOrders(t, env, soNo) != 1 || payCountExtensions(t, env, payOrder.ID) != 1 {
 		t.Fatalf("首次发起后 pay 单应仍 1 笔、extension 1 条")
 	}
+	if got := payFindPayOrder(t, env, soNo); got.Status != paymodel.OrderStatusSuccess {
+		t.Fatalf("mock 自动回调后 pay 单应成功 10，实际 %d", got.Status)
+	}
 
-	// 模拟回调成功（服务入口 = HTTP 端点同路径）：联动同事务置单 + 积分。
-	payMockNotify(t, env, memberID, payOrder.ID, "success", false)
+	// 自动回调同事务联动：mall 订单已支付 + pay 四列 + 积分按实付入账
+	//（¥39.80 → 39 分，point_per_yuan=1 默认整数元）+ 库存已扣。
 	mallRow = payReadMallOrder(t, env, orderID)
 	if mallRow.Status != mallmodel.TradeOrderStatusPaid {
-		t.Fatalf("回调后 mall 订单应已支付 10，实际 %d", mallRow.Status)
+		t.Fatalf("自动回调后 mall 订单应已支付 10，实际 %d", mallRow.Status)
 	}
 	if mallRow.PayOrderID != payOrder.ID || mallRow.PayOrderNo != payOrder.No ||
 		mallRow.PayChannelCode != "mock" || mallRow.PayTime == nil {
-		t.Fatalf("回调后 pay 四列应回填：%d/%s/%s/%v",
+		t.Fatalf("自动回调后 pay 四列应回填：%d/%s/%s/%v",
 			mallRow.PayOrderID, mallRow.PayOrderNo, mallRow.PayChannelCode, mallRow.PayTime)
 	}
 	if got := payMemberPointBalance(t, env, memberID); got != 39 {
@@ -274,6 +279,14 @@ func TestIntegrationTradePayMockFullChain(t *testing.T) {
 	}
 	if got := tradeSKUStock(t, env, adminToken, spuID); got != 3 {
 		t.Fatalf("库存应已扣至 3（下单扣减），实际 %d", got)
+	}
+
+	// /pay/mock/notify 挂在受保护组（系统 JWT）：会员 HMAC 令牌进不去（401），
+	// C 端不再依赖外部触发回调。
+	status, api := env.Request(t, http.MethodPost, "/pay/mock/notify", memberToken,
+		map[string]any{"orderId": payOrder.ID, "result": "success"})
+	if status != http.StatusUnauthorized {
+		t.Fatalf("会员令牌调用 /pay/mock/notify 应 401，实际 HTTP %d code %d msg %q", status, api.Code, api.Msg)
 	}
 
 	// 支付后重复发起 409（状态守卫）；重复回调不双入账（无处理中发起）。
@@ -344,19 +357,28 @@ func TestIntegrationTradePayWalletChannelNotBound(t *testing.T) {
 		t.Fatalf("不应有积分入账，实际 %d", got)
 	}
 
-	// mock 渠道不受影响：同单改走 mock 正常发起（渠道域只收窄到 wallet）。
+	// mock 渠道不受影响：同单改走 mock 正常发起并自动回调成功（渠道域只收窄到 wallet）。
 	submit := paySubmitOrderPay(t, env, memberToken, orderID, "mock", http.StatusOK)
-	if int8(submit["status"].(float64)) != 0 || submit["displayMode"] != "none" {
-		t.Fatalf("mock 发起应 status=0 displayMode=none：%s", submit)
+	if int8(submit["status"].(float64)) != mallmodel.TradeOrderStatusPaid {
+		t.Fatalf("mock 发起自动回调后应 status=10：%s", submit)
+	}
+	if got := payReadMallOrder(t, env, orderID); got.Status != mallmodel.TradeOrderStatusPaid {
+		t.Fatalf("mock 自动回调后 mall 订单应已支付，实际 %d", got.Status)
+	}
+	if got := payMemberPointBalance(t, env, memberID); got != 30 {
+		t.Fatalf("mock 支付后积分应按实付 30 入账，实际 %d", got)
 	}
 }
 
 // ---------- 发起支付幂等 + 取消守卫回滚 ----------
 
 // TestIntegrationTradePayIdempotentAndCancelGuard 发起支付幂等（同 pay 单、
-// extension 递增）与取消后守卫：取消后发起支付 409；取消后在途 pay 单的
-// 成功回调被守卫拒绝——整笔支付认领事务回滚（pay 单回未支付、积分无入账、
-// mall 订单留已取消），残留待支付 pay 单由 pay 超时关单 job 收口。
+// extension 递增）与取消后守卫：取消后 mall 发起支付 409；取消后在途 pay
+// 单的成功回调被守卫拒绝——整笔支付认领事务回滚（pay 单回未支付、积分无
+// 入账、mall 订单留已取消），残留待支付 pay 单由 pay 超时关单 job 收口。
+//
+// 在途支付经 paySvc.SubmitOrder 直建（真实渠道「已发起、回调未到达」同形；
+// mall 端点 mock 渠道自动回调即已支付，无法停在待支付）。
 func TestIntegrationTradePayIdempotentAndCancelGuard(t *testing.T) {
 	env := testutil.NewIntegrationEnv(t)
 	adminToken := env.Login(t, "admin", "123456")
@@ -370,14 +392,15 @@ func TestIntegrationTradePayIdempotentAndCancelGuard(t *testing.T) {
 	soNo := order["no"].(string)
 	payOrder := payFindPayOrder(t, env, soNo)
 
-	// 重复发起支付幂等：同 pay 单复用（pay_order 恒 1 笔），extension 每次递增
-	//（pay 侧「待支付订单可重复 submit」语义，mall 侧不重复挂单）。
-	first := paySubmitOrderPay(t, env, memberToken, orderID, "mock", http.StatusOK)
-	second := paySubmitOrderPay(t, env, memberToken, orderID, "mock", http.StatusOK)
-	if int64(first["payOrderId"].(float64)) != payOrder.ID ||
-		int64(second["payOrderId"].(float64)) != payOrder.ID {
-		t.Fatalf("重复发起应复用同 pay 单 %d，实际 %v/%v",
-			payOrder.ID, first["payOrderId"], second["payOrderId"])
+	// 在途支付：pay 侧待支付订单可重复 submit（每次新 extension，同 pay 单
+	// 幂等复用：pay_order 恒 1 笔、extension 每次递增）。
+	payCtx := payTenantCtx(memberID, tenant.DefaultID)
+	for i := 0; i < 2; i++ {
+		if _, err := env.App.Pay.SubmitOrder(payCtx, &paydto.OrderSubmitReq{
+			OrderID: payOrder.ID, ChannelCode: "mock",
+		}, "127.0.0.1"); err != nil {
+			t.Fatalf("第 %d 次在途发起支付: %v", i+1, err)
+		}
 	}
 	if payCountPayOrders(t, env, soNo) != 1 {
 		t.Fatalf("重复发起不应新建 pay 单")
@@ -421,5 +444,63 @@ func TestIntegrationTradePayIdempotentAndCancelGuard(t *testing.T) {
 	}
 	if payCountExtensions(t, env, payOrder.ID) != 2 {
 		t.Fatalf("守卫回滚不应保留本次回调的 extension 置成功（extension 恒 2）")
+	}
+
+	// 复用已关闭/过期 pay 单（PR #184 审查 P2）：pay CreateOrder 幂等快路径返回
+	// 失效原单时不再 Submit；同事务关闭 mall 订单 40 + 回补库存，409 提示重新下单。
+	tradeAddCart(t, env, memberToken, skuID, 2)
+	orderClosed := tradeCreateOrder(t, env, memberToken, addressID, "pay 单已关闭")
+	idClosed := int64(orderClosed["id"].(float64))
+	payClosed := payFindPayOrder(t, env, orderClosed["no"].(string))
+	if err := env.DB.Exec("UPDATE pay_order SET status = ? WHERE id = ?",
+		paymodel.OrderStatusClosed, payClosed.ID).Error; err != nil {
+		t.Fatalf("直改 pay 单状态: %v", err)
+	}
+	status, api = env.Request(t, http.MethodPost,
+		"/mall/app/trade/order/"+itoa(idClosed)+"/pay", memberToken,
+		map[string]any{"channelCode": "mock"})
+	if status != http.StatusConflict || !strings.Contains(api.Msg, "重新下单") {
+		t.Fatalf("已关闭 pay 单发起支付应 409 提示重新下单，实际 HTTP %d code %d msg %q",
+			status, api.Code, api.Msg)
+	}
+	mallRow = payReadMallOrder(t, env, idClosed)
+	if mallRow.Status != mallmodel.TradeOrderStatusClosed || mallRow.CloseTime == nil ||
+		!strings.Contains(mallRow.CloseReason, "支付单已关闭") {
+		t.Fatalf("已关闭 pay 单应关闭 mall 订单 40 并落 close_time/reason：%+v", mallRow)
+	}
+	if payCountExtensions(t, env, payClosed.ID) != 0 {
+		t.Fatalf("失效 pay 单不应再发起支付（extension 应为 0）")
+	}
+	if got := tradeSKUStock(t, env, adminToken, skuID); got != 2 {
+		t.Fatalf("关单应回补库存至 2，实际 %d", got)
+	}
+
+	// 已过期 pay 单（expire_time 已过）：同口径收口。
+	tradeAddCart(t, env, memberToken, skuID, 1)
+	orderExpired := tradeCreateOrder(t, env, memberToken, addressID, "pay 单已过期")
+	idExpired := int64(orderExpired["id"].(float64))
+	payExpired := payFindPayOrder(t, env, orderExpired["no"].(string))
+	if err := env.DB.Exec("UPDATE pay_order SET expire_time = ? WHERE id = ?",
+		time.Now().Add(-time.Hour), payExpired.ID).Error; err != nil {
+		t.Fatalf("直改 pay 单过期时间: %v", err)
+	}
+	status, api = env.Request(t, http.MethodPost,
+		"/mall/app/trade/order/"+itoa(idExpired)+"/pay", memberToken,
+		map[string]any{"channelCode": "mock"})
+	if status != http.StatusConflict || !strings.Contains(api.Msg, "重新下单") ||
+		!strings.Contains(api.Msg, "过期") {
+		t.Fatalf("已过期 pay 单发起支付应 409 提示过期并重新下单，实际 HTTP %d code %d msg %q",
+			status, api.Code, api.Msg)
+	}
+	mallRow = payReadMallOrder(t, env, idExpired)
+	if mallRow.Status != mallmodel.TradeOrderStatusClosed || mallRow.CloseTime == nil ||
+		!strings.Contains(mallRow.CloseReason, "支付单已过期") {
+		t.Fatalf("已过期 pay 单应关闭 mall 订单 40 并落 close_time/reason：%+v", mallRow)
+	}
+	if payCountExtensions(t, env, payExpired.ID) != 0 {
+		t.Fatalf("过期 pay 单不应再发起支付（extension 应为 0）")
+	}
+	if got := tradeSKUStock(t, env, adminToken, skuID); got != 2 {
+		t.Fatalf("关单应回补库存至 2，实际 %d", got)
 	}
 }

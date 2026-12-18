@@ -18,9 +18,16 @@ import (
 // 存在性）；加购边界：SKU 必须属于上架 SPU（下架 409）。
 
 // AppAddCart 加购（POST /mall/app/cart）：skuId + count 正整数；同 SKU 合并
-// 数量（upsert 原子递增，UNIQUE 兜底并发）；SKU 必须存在且归属上架 SPU
-// （下架 409「商品已下架」，不存在 404——不泄露存在性）。
+// 数量（事务内 upsert 原子递增后读回合并结果，超过 MaxOrderItemCount 回滚
+// 并 409；不先 SELECT ... FOR UPDATE 锁槽位——并发不同用户首次加购同一 SKU
+// 会在唯一键间隙锁上互相死锁）；SKU 必须存在且归属上架 SPU（下架 409「商品
+// 已下架」，不存在 404——不泄露存在性）。缺租户上下文 fail-closed 401（不落
+// tenant_id=0 脏数据）。
 func (s *Service) AppAddCart(ctx context.Context, userID int64, req *dto.AppCartAddReq) error {
+	tenantID := mallTenantID(ctx)
+	if tenantID == 0 {
+		return xerr.Unauthorized("")
+	}
 	if err := ValidateOrderItemCount(req.Count); err != nil {
 		return err
 	}
@@ -28,13 +35,28 @@ func (s *Service) AppAddCart(ctx context.Context, userID int64, req *dto.AppCart
 	if err != nil {
 		return err
 	}
-	return s.repo.UpsertCartMerge(ctx, &model.TradeCart{
-		TenantID: mallTenantID(ctx),
-		UserID:   userID,
-		SPUID:    sku.SPUID,
-		SKUID:    sku.ID,
-		Count:    req.Count,
-		Selected: 1,
+	return s.repo.Transaction(ctx, func(tx *mallrepo.Repository) error {
+		if err := tx.UpsertCartMerge(ctx, &model.TradeCart{
+			TenantID: tenantID,
+			UserID:   userID,
+			SPUID:    sku.SPUID,
+			SKUID:    sku.ID,
+			Count:    req.Count,
+			Selected: 1,
+		}); err != nil {
+			return err
+		}
+		// 合并上限检查：upsert 行锁串行化同 (user, sku) 并发合并；读回结果
+		// 越界则返回 409，由外层 Transaction 回滚本次合并（不落部分增量）。
+		merged, err := tx.FindCartByUserSKU(ctx, userID, sku.ID)
+		if err != nil {
+			return err
+		}
+		if merged != nil && merged.Count > MaxOrderItemCount {
+			return xerr.Conflict(fmt.Sprintf("购物车数量合并后为 %d，超过上限：期望不超过 %d",
+				merged.Count, MaxOrderItemCount))
+		}
+		return nil
 	})
 }
 
@@ -87,7 +109,7 @@ func (s *Service) AppUpdateCartCount(ctx context.Context, userID, cartID int64, 
 // {0,1}（400）；行不存在/跨会员 404。
 func (s *Service) AppSelectCart(ctx context.Context, userID, cartID int64, selected int8) error {
 	if selected != 0 && selected != 1 {
-		return xerr.BadRequest("selected 取值只能为 0 或 1")
+		return xerr.BadRequest(fmt.Sprintf("selected 取值 %d 不合法：期望 0（未选中）或 1（选中）", selected))
 	}
 	rows, err := s.repo.UpdateCartSelected(ctx, cartID, userID, selected)
 	if err != nil {
@@ -99,20 +121,32 @@ func (s *Service) AppSelectCart(ctx context.Context, userID, cartID int64, selec
 	return nil
 }
 
-// AppDeleteCart 删除购物车行（POST /mall/app/cart/delete，批量）：IDs 非空；
-// 行不存在/跨会员 404（全或无：任一不可见即 404，不部分删除）。
+// AppDeleteCart 删除购物车行（POST /mall/app/cart/delete，批量）：IDs 去重
+// 后事务内删除，影响行数必须等于去重后的数量；不等（含他人/不存在 ID）整体
+// 回滚 + 404——全或无，不部分删除（防越权/脏 ID 静默吞掉部分行）。
 func (s *Service) AppDeleteCart(ctx context.Context, userID int64, ids []int64) error {
 	if len(ids) == 0 {
 		return xerr.BadRequest("请选择要删除的购物车项")
 	}
-	rows, err := s.repo.DeleteCartRows(ctx, userID, ids)
-	if err != nil {
-		return err
+	unique := make([]int64, 0, len(ids))
+	seen := make(map[int64]struct{}, len(ids))
+	for _, id := range ids {
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+		unique = append(unique, id)
 	}
-	if rows == 0 {
-		return xerr.NotFound("购物车项不存在")
-	}
-	return nil
+	return s.repo.Transaction(ctx, func(tx *mallrepo.Repository) error {
+		rows, err := tx.DeleteCartRows(ctx, userID, unique)
+		if err != nil {
+			return err
+		}
+		if rows != int64(len(unique)) {
+			return xerr.NotFound("购物车项不存在")
+		}
+		return nil
+	})
 }
 
 // AppListCart 我的购物车（GET /mall/app/cart）：全量行 + SKU 现价/现库存/
@@ -136,13 +170,20 @@ func (s *Service) AppListCart(ctx context.Context, userID int64) (*dto.AppCartLi
 			Count:    row.Count,
 			Selected: row.Selected,
 		}
-		sku, spu := s.loadCartSkuSpu(ctx, row)
+		sku, spu, err := s.loadCartSkuSpu(ctx, row)
+		if err != nil {
+			return nil, err
+		}
 		if sku != nil {
 			item.Properties = sku.Properties
 			item.SKUPicURL = sku.PicURL
 			item.Price = sku.Price
 			item.Stock = sku.Stock
-			item.Subtotal = OrderItemSubtotal(sku.Price, row.Count)
+			subtotal, err := OrderItemSubtotal(sku.Price, row.Count)
+			if err != nil {
+				return nil, orderAmountError(err)
+			}
+			item.Subtotal = subtotal
 		}
 		if spu != nil {
 			item.SPUName = spu.Name
@@ -159,7 +200,10 @@ func (s *Service) AppListCart(ctx context.Context, userID int64) (*dto.AppCartLi
 		}
 		items = append(items, item)
 	}
-	amounts := ComputeOrderAmount(selectedLines, money.FromCents(0), money.FromCents(0))
+	amounts, err := ComputeOrderAmount(selectedLines, money.FromCents(0), money.FromCents(0))
+	if err != nil {
+		return nil, orderAmountError(err)
+	}
 	return &dto.AppCartListResp{
 		Items: items,
 		Summary: dto.AppCartSummary{
@@ -171,17 +215,24 @@ func (s *Service) AppListCart(ctx context.Context, userID int64) (*dto.AppCartLi
 }
 
 // loadCartSkuSpu 购物车行的 SKU/SPU 现值（批量端点外单行查询——购物车行数
-// 量级小；查不到（软删/异常）返回 nil，不阻断列表）。
-func (s *Service) loadCartSkuSpu(ctx context.Context, row *model.TradeCart) (*model.ProductSKU, *model.ProductSPU) {
+// 量级小）；查不到（软删）返回 nil（不阻断列表），repo 读取失败返回并向上
+// 传播（不静默降级为「商品缺失」）。
+func (s *Service) loadCartSkuSpu(ctx context.Context, row *model.TradeCart) (*model.ProductSKU, *model.ProductSPU, error) {
 	skus, err := s.repo.ListSKUsByIDs(ctx, []int64{row.SKUID})
-	if err != nil || len(skus) == 0 {
-		return nil, nil
+	if err != nil {
+		return nil, nil, err
+	}
+	if len(skus) == 0 {
+		return nil, nil, nil
 	}
 	spus, err := s.repo.ListSPUsByIDs(ctx, []int64{row.SPUID})
-	if err != nil || len(spus) == 0 {
-		return &skus[0], nil
+	if err != nil {
+		return nil, nil, err
 	}
-	return &skus[0], &spus[0]
+	if len(spus) == 0 {
+		return &skus[0], nil, nil
+	}
+	return &skus[0], &spus[0], nil
 }
 
 // settlementLine 是试算/下单共用的结算行（购物车选中项 × SKU/SPU 现值）。
@@ -254,6 +305,10 @@ func (s *Service) loadSettlementLinesIn(ctx context.Context, r *mallrepo.Reposit
 		if pic == "" {
 			pic = spu.PicURL
 		}
+		subtotal, err := OrderItemSubtotal(sku.Price, c.Count)
+		if err != nil {
+			return nil, orderAmountError(err)
+		}
 		lines = append(lines, settlementLine{
 			CartID:   c.ID,
 			SKUID:    sku.ID,
@@ -263,7 +318,7 @@ func (s *Service) loadSettlementLinesIn(ctx context.Context, r *mallrepo.Reposit
 			Props:    sku.Properties,
 			Price:    sku.Price,
 			Count:    c.Count,
-			Subtotal: OrderItemSubtotal(sku.Price, c.Count),
+			Subtotal: subtotal,
 		})
 	}
 	return lines, nil

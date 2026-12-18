@@ -121,12 +121,12 @@ func TestIntegrationTradePayCrossAppClaimRejected(t *testing.T) {
 		t.Fatalf("库存应保持下单扣减后的 4（认领回滚不回补），实际 %d", got)
 	}
 
-	// 无误伤：受害订单走 mall 应用合法 mock 链路照常支付成功 + 积分按实付入账。
+	// 无误伤：受害订单走 mall 应用合法 mock 链路照常支付（端点内自动回调
+	// 成功）+ 积分按实付入账。
 	submit := paySubmitOrderPay(t, env, memberToken, orderID, "mock", http.StatusOK)
-	if int8(submit["status"].(float64)) != 0 {
-		t.Fatalf("mall 应用 mock 发起应 status=0：%s", submit)
+	if int8(submit["status"].(float64)) != 10 {
+		t.Fatalf("mall 应用 mock 自动回调后应 status=10：%s", submit)
 	}
-	payMockNotify(t, env, memberID, mallPayOrderID, "success", false)
 	mallRow = payReadMallOrder(t, env, orderID)
 	if mallRow.Status != mallmodel.TradeOrderStatusPaid || mallRow.PayOrderID != mallPayOrderID {
 		t.Fatalf("合法链路应正常支付：status=%d payOrderID=%d", mallRow.Status, mallRow.PayOrderID)

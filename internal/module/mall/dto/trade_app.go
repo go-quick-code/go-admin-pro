@@ -175,16 +175,18 @@ type AppCancelOrderReq struct {
 }
 
 // AppOrderPayReq 发起支付（POST /mall/app/trade/order/:id/pay，需会员令牌，
-// issue #181 T8）：渠道码 ∈ pay 渠道码常量（mall 支付应用绑定 mock/wallet）。
+// issue #181 T8）：渠道码 ∈ pay 渠道码常量（mall 支付应用只绑定 mock——
+// C1 止血，wallet 预留待根因修复；对未绑定渠道发起 409）。
 // 金额/单号不收——pay 单金额 = 订单 pay_money（服务端定，同 pay 收银台口径）。
 type AppOrderPayReq struct {
 	ChannelCode string `json:"channelCode" binding:"required,max=32"`
 }
 
 // AppOrderPayResp 发起支付响应（收银台参数形状照 pay OrderSubmitResp）：
-// wallet 渠道同步成功（status=10，订单联动已支付）；mock 渠道停在待支付
-// （status=0，displayMode=none，等渠道回调——MVP 由支付成功联动置单）。
-// payOrderId/payOrderNo 是挂单支付单（同 SO 幂等复用时即原单）。
+// wallet 渠道同步成功（status=10，订单联动已支付，当前 mall 应用未绑定）；
+// mock 渠道由 mall 端点自动回调（spec §4「mock 渠道自动回调」），响应即最终
+// 状态 status=10（订单联动已支付）。payOrderId/payOrderNo 是挂单支付单
+// （同 SO 幂等复用时即原单）。
 type AppOrderPayResp struct {
 	PayOrderID  int64  `json:"payOrderId"`
 	PayOrderNo  string `json:"payOrderNo"`
