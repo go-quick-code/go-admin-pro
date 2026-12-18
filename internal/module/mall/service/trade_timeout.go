@@ -102,7 +102,7 @@ func (s *Service) closeTimeoutOrders(ctx context.Context, tenantID int64) (int64
 	var closed int64
 	var errs []error
 	for i := range orders {
-		n, err := s.closeTimeoutOrder(ctx, tenantID, orders[i].ID, now)
+		n, err := s.closePendingOrder(ctx, tenantID, orders[i].ID, OrderTimeoutCloseReason, now)
 		if err != nil {
 			errs = append(errs, fmt.Errorf("订单 %d 超时关单失败: %w", orders[i].ID, err))
 			continue
@@ -115,13 +115,14 @@ func (s *Service) closeTimeoutOrders(ctx context.Context, tenantID int64) (int64
 	return closed, nil
 }
 
-// closeTimeoutOrder 认领关单一单（同事务：条件 UPDATE 0→40 落 close_time/
+// closePendingOrder 认领关单一单（同事务：条件 UPDATE 0→40 落 close_time/
 // close_reason + 按订单项回补库存，照取消回补「状态迁移与回补同事务、失败
-// 整体回滚」的收口）。认领 0 行（列出后已被并发改动）返回 0 且不回补。
-func (s *Service) closeTimeoutOrder(ctx context.Context, tenantID, orderID int64, now time.Time) (int64, error) {
+// 整体回滚」的收口）。超时关单与失效支付单关单共用（reason 由调用方定）。
+// 认领 0 行（列出/校验后已被并发改动）返回 0 且不回补。
+func (s *Service) closePendingOrder(ctx context.Context, tenantID, orderID int64, reason string, now time.Time) (int64, error) {
 	var closed int64
 	err := s.repo.Transaction(ctx, func(tx *mallrepo.Repository) error {
-		rows, err := tx.ClaimOrderTimeout(ctx, orderID, tenantID, OrderTimeoutCloseReason, now)
+		rows, err := tx.ClaimOrderClose(ctx, orderID, tenantID, reason, now)
 		if err != nil {
 			return err
 		}

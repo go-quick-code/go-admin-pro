@@ -166,6 +166,26 @@ func (s *Service) AppPayOrder(ctx context.Context, memberID, orderID int64, req 
 	if err != nil {
 		return nil, err
 	}
+	// 复用校验（PR #184 审查 P2）：pay CreateOrder 幂等快路径对同号返回任意
+	// 状态的原单。口径与窗口：
+	//   - pay 单已关闭（30）：该 pay 单不可能再收款 → 同事务关闭 mall 订单
+	//     （0→40，close_reason 注明支付单已关闭）+ 回补库存，返回 409 提示
+	//     重新下单；
+	//   - pay 单已过 ExpireTime（创建后 2 小时，pay orderExpireDuration，与
+	//     pay SubmitOrder 过期判定同一谓词）：同样不再 Submit，按无效支付单
+	//     收口关单 + 回补库存 + 409 提示重新下单（否则 mall 订单卡在待支付
+	//     且库存被占用，直到 mall 超时关单 job 跑到）；
+	//   - pay 单成功/已退款（异常态，资金面由 pay/人工收口）：不自动关单，
+	//     返回明确 409 不可支付。
+	if payOrder.Status == paymodel.OrderStatusClosed {
+		return nil, s.closeOrderForInvalidPay(ctx, tenantID, order.ID, "支付单已关闭")
+	}
+	if payOrder.Status != paymodel.OrderStatusPending {
+		return nil, xerr.Conflict(payOrderStatusMessage(payOrder.Status))
+	}
+	if payOrder.ExpireTime != nil && s.businessNow().After(*payOrder.ExpireTime) {
+		return nil, s.closeOrderForInvalidPay(ctx, tenantID, order.ID, "支付单已过期")
+	}
 	// payOrderId 记回（首建链路）：mall 订单与 pay 单不同事务（两段式裁决
 	// ——pay 建单失败订单留待支付无支付单，C 端重试发起支付时补建；此处
 	// UPDATE 只补 pay_order_id=0 的首次绑定，不覆盖）。已记录但 pay 单号
@@ -224,6 +244,31 @@ func (s *Service) delegateMemberCtx(ctx context.Context, memberID, tenantID int6
 		TenantID: tenantID,
 		Username: "mall:member:" + mobile,
 	})
+}
+
+// closeOrderForInvalidPay 关闭已失效支付单对应的待支付 mall 订单并回补库存
+// （同事务），返回 409 提示重新下单。认领 0 行（并发状态变更）返回通用 409。
+func (s *Service) closeOrderForInvalidPay(ctx context.Context, tenantID, orderID int64, reason string) error {
+	closed, err := s.closePendingOrder(ctx, tenantID, orderID, reason, s.businessNow())
+	if err != nil {
+		return err
+	}
+	if closed == 0 {
+		return xerr.Conflict("订单状态已变更，请刷新后重试")
+	}
+	return xerr.Conflict(reason + "，订单已自动关闭，请重新下单")
+}
+
+// payOrderStatusMessage 复用到的非待支付 pay 单（非关闭分支）的 409 文案。
+func payOrderStatusMessage(status int8) string {
+	switch status {
+	case paymodel.OrderStatusSuccess:
+		return "支付单已支付，请刷新订单状态后重试"
+	case paymodel.OrderStatusRefunded:
+		return "支付单已退款，无法发起支付"
+	default:
+		return "支付单当前状态不可支付"
+	}
 }
 
 // orderPayConflictMessage 按当前状态给不可发起支付的 409 文案（对齐取消侧

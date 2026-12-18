@@ -191,13 +191,14 @@ func (r *Repository) ListTimeoutOrders(ctx context.Context, cutoff time.Time) ([
 	return list, err
 }
 
-// ClaimOrderTimeout 超时关单认领（状态机 0→40 的条件 UPDATE，issue #182，
-// T9；形状同 ClaimOrderCancel/ClaimOrderCancelByAdmin）：仅当行仍处于待支付
-// （status=0）时置已关闭 + close_time/close_reason（"超时未支付"），返回影响
-// 行数（0 = 列出后已被并发改动——支付成功/用户取消先行认领 → 本轮跳过，
-// 不回补不计数；已取消(30)/已支付(10)等非待支付行天然不在 WHERE 内，终态
-// 无出边）。只能在事务内调用（与库存回补同事务）。
-func (r *Repository) ClaimOrderTimeout(ctx context.Context, orderID, tenantID int64, reason string, now time.Time) (int64, error) {
+// ClaimOrderClose 关单认领（状态机 0→40 的条件 UPDATE；超时关单与失效
+// 支付单关单共用，形状同 ClaimOrderCancel/ClaimOrderCancelByAdmin）：仅当行
+// 仍处于待支付（status=0）时置已关闭 + close_time/close_reason（调用方按
+// 场景传入，超时为「超时未支付」，失效支付单为「支付单已关闭/已过期」），
+// 返回影响行数（0 = 列出/校验后已被并发改动——支付成功/用户取消先行认领
+// → 跳过不回补不计数；已取消(30)/已支付(10)等非待支付行天然不在 WHERE 内，
+// 终态无出边）。只能在事务内调用（与库存回补同事务）。
+func (r *Repository) ClaimOrderClose(ctx context.Context, orderID, tenantID int64, reason string, now time.Time) (int64, error) {
 	res := r.db.WithContext(ctx).Exec(
 		"UPDATE `trade_order` SET `status` = ?, `close_time` = ?, `close_reason` = ?, "+
 			"`updated_at` = ?, `updater` = ? "+
