@@ -235,6 +235,10 @@ func TestIntegrationJobHandlerNameImmutable(t *testing.T) {
 	if status != http.StatusBadRequest {
 		t.Fatalf("修改 handlerName：HTTP %d code %d msg %q，期望 400", status, api.Code, api.Msg)
 	}
+	if !strings.Contains(api.Msg, "不可修改") || !strings.Contains(api.Msg, systemJobHandler) ||
+		!strings.Contains(api.Msg, "demoJob") {
+		t.Fatalf("修改 handlerName 文案应说明不可修改并带提交值与存量值，实际 %q", api.Msg)
+	}
 	status, api = env.Request(t, http.MethodGet, fmt.Sprintf("/infra/job/%d", jobID), admin, nil)
 	if status != http.StatusOK || api.Code != 0 {
 		t.Fatalf("读取任务：HTTP %d code %d msg %q", status, api.Code, api.Msg)

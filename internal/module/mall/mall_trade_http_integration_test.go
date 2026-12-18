@@ -890,11 +890,14 @@ func TestIntegrationTradeCancelEmptyAndInvalidBody(t *testing.T) {
 		t.Fatalf("空 JSON 请求体取消后状态/原因不符：%v", detail)
 	}
 
-	// 非法 JSON：400，订单仍待支付，库存不回补。
+	// 非法 JSON：400（通用中文文案，不泄露 Go/json 原始错误），订单仍待支付，库存不回补。
 	orderBadJSON := newOrder()
 	status, api = tradeRawCancelRequest(t, env, memberToken, orderBadJSON, `{"reason":`, true)
 	if status != http.StatusBadRequest || api.Code != 400 {
 		t.Fatalf("非法 JSON 取消应 400，实际 HTTP %d code %d msg %q", status, api.Code, api.Msg)
+	}
+	if api.Msg != "请求体不是合法的 JSON" {
+		t.Fatalf("非法 JSON 取消文案应为通用中文提示，实际 %q", api.Msg)
 	}
 	detail = orderDetail(orderBadJSON)
 	if detail["status"] != float64(mallmodel.TradeOrderStatusPending) || detail["cancelTime"] != nil {
@@ -904,19 +907,39 @@ func TestIntegrationTradeCancelEmptyAndInvalidBody(t *testing.T) {
 		t.Fatalf("非法 JSON 取消不应回补库存，应仍 19，实际 %d", got)
 	}
 
-	// reason 超长（201 字）：400，订单/库存不变。
+	// 字段类型不符（reason 为数字）：400 中文文案说明字段与格式，订单/库存不变。
+	orderBadType := newOrder()
+	status, api = tradeRawCancelRequest(t, env, memberToken, orderBadType, `{"reason":123}`, true)
+	if status != http.StatusBadRequest || api.Code != 400 {
+		t.Fatalf("reason 类型不符取消应 400，实际 HTTP %d code %d msg %q", status, api.Code, api.Msg)
+	}
+	if api.Msg != "请求参数错误：字段 reason 格式不正确" {
+		t.Fatalf("reason 类型不符文案应说明字段与格式，实际 %q", api.Msg)
+	}
+	detail = orderDetail(orderBadType)
+	if detail["status"] != float64(mallmodel.TradeOrderStatusPending) || detail["cancelTime"] != nil {
+		t.Fatalf("reason 类型不符取消不应改订单：%v", detail)
+	}
+	if got := tradeSKUStock(t, env, adminToken, spuID); got != 18 {
+		t.Fatalf("reason 类型不符取消不应回补库存，应仍 18，实际 %d", got)
+	}
+
+	// reason 超长（201 字）：400 中文文案说明字段与上限，订单/库存不变。
 	orderLongReason := newOrder()
 	longBody := `{"reason":"` + strings.Repeat("不", 201) + `"}`
 	status, api = tradeRawCancelRequest(t, env, memberToken, orderLongReason, longBody, true)
 	if status != http.StatusBadRequest || api.Code != 400 {
 		t.Fatalf("超长 reason 取消应 400，实际 HTTP %d code %d msg %q", status, api.Code, api.Msg)
 	}
+	if api.Msg != "请求参数错误：字段 reason 长度不能超过 200 字" {
+		t.Fatalf("超长 reason 文案应说明字段与 200 字上限，实际 %q", api.Msg)
+	}
 	detail = orderDetail(orderLongReason)
 	if detail["status"] != float64(mallmodel.TradeOrderStatusPending) || detail["cancelTime"] != nil {
 		t.Fatalf("超长 reason 取消不应改订单：%v", detail)
 	}
-	if got := tradeSKUStock(t, env, adminToken, spuID); got != 18 {
-		t.Fatalf("超长 reason 取消不应回补库存，应仍 18，实际 %d", got)
+	if got := tradeSKUStock(t, env, adminToken, spuID); got != 17 {
+		t.Fatalf("超长 reason 取消不应回补库存，应仍 17，实际 %d", got)
 	}
 
 	// 超大请求体（带合法小 reason 的超长填充字段）：仍 400，订单/库存不变。
@@ -926,12 +949,15 @@ func TestIntegrationTradeCancelEmptyAndInvalidBody(t *testing.T) {
 	if status != http.StatusBadRequest || api.Code != 400 {
 		t.Fatalf("超大请求体取消应 400，实际 HTTP %d code %d msg %q", status, api.Code, api.Msg)
 	}
+	if api.Msg != "请求体过大，上限 8KB" {
+		t.Fatalf("超大请求体文案应说明上限，实际 %q", api.Msg)
+	}
 	detail = orderDetail(orderHugeBody)
 	if detail["status"] != float64(mallmodel.TradeOrderStatusPending) || detail["cancelTime"] != nil {
 		t.Fatalf("超大请求体取消不应改订单：%v", detail)
 	}
-	if got := tradeSKUStock(t, env, adminToken, spuID); got != 17 {
-		t.Fatalf("超大请求体取消不应回补库存，应仍 17，实际 %d", got)
+	if got := tradeSKUStock(t, env, adminToken, spuID); got != 16 {
+		t.Fatalf("超大请求体取消不应回补库存，应仍 16，实际 %d", got)
 	}
 
 	// 带合法 reason：取消成功并落 cancel_reason，库存回补。
@@ -942,7 +968,7 @@ func TestIntegrationTradeCancelEmptyAndInvalidBody(t *testing.T) {
 	if detail["status"] != float64(mallmodel.TradeOrderStatusCanceled) || detail["cancelReason"] != "不想要了" {
 		t.Fatalf("带 reason 取消后状态/原因不符：%v", detail)
 	}
-	if got := tradeSKUStock(t, env, adminToken, spuID); got != 17 {
-		t.Fatalf("带 reason 取消应回补库存到 17，实际 %d", got)
+	if got := tradeSKUStock(t, env, adminToken, spuID); got != 16 {
+		t.Fatalf("带 reason 取消应回补库存到 16，实际 %d", got)
 	}
 }
