@@ -102,7 +102,7 @@ func (s *Service) AppUpdateCartCount(ctx context.Context, userID, cartID int64, 
 // {0,1}（400）；行不存在/跨会员 404。
 func (s *Service) AppSelectCart(ctx context.Context, userID, cartID int64, selected int8) error {
 	if selected != 0 && selected != 1 {
-		return xerr.BadRequest("selected 取值只能为 0 或 1")
+		return xerr.BadRequest(fmt.Sprintf("selected 取值 %d 不合法：期望 0（未选中）或 1（选中）", selected))
 	}
 	rows, err := s.repo.UpdateCartSelected(ctx, cartID, userID, selected)
 	if err != nil {

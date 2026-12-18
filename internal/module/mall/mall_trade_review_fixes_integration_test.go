@@ -362,3 +362,56 @@ func TestIntegrationTradeAppAddCartRequiresTenant(t *testing.T) {
 		t.Fatalf("无租户上下文加购应 401，实际 %v", err)
 	}
 }
+
+// TestIntegrationTradeValidationMessages 交易域用户可见错误文案补齐非法值
+// 与期望格式：订单状态过滤（C 端/管理端/导出三处）、selected、时间布局。
+func TestIntegrationTradeValidationMessages(t *testing.T) {
+	env := testutil.NewIntegrationEnv(t)
+	adminToken := env.Login(t, "admin", "123456")
+
+	// 管理端订单分页与导出：状态过滤 99 → 400，文案含非法值与五态枚举。
+	for _, path := range []string{
+		"/mall/trade/order/page?pageNo=1&pageSize=10&status=99",
+		"/mall/trade/order/export-excel?status=99",
+	} {
+		status, api := env.Request(t, http.MethodGet, path, adminToken, nil)
+		if status != http.StatusBadRequest || !strings.Contains(api.Msg, "99") ||
+			!strings.Contains(api.Msg, "0 待支付") {
+			t.Fatalf("%s 应 400 且文案含 99 与期望状态枚举，实际 HTTP %d code %d msg %q",
+				path, status, api.Code, api.Msg)
+		}
+	}
+
+	// 管理端时间格式错误：文案列出支持的全部 layouts。
+	status, api := env.Request(t, http.MethodGet,
+		"/mall/trade/order/page?pageNo=1&pageSize=10&startTime=bad", adminToken, nil)
+	if status != http.StatusBadRequest {
+		t.Fatalf("非法开始时间应 400，实际 HTTP %d code %d msg %q", status, api.Code, api.Msg)
+	}
+	for _, want := range []string{"bad", "2006-01-02 15:04:05", "2006-01-02T15:04:05", "2006-01-02"} {
+		if !strings.Contains(api.Msg, want) {
+			t.Fatalf("时间格式错误文案 %q 应含 %q", api.Msg, want)
+		}
+	}
+
+	memberID := tradeAdminCreateMember(t, env, adminToken, "13891009007")
+	memberToken := tradeMemberToken(t, env, memberID)
+
+	// C 端订单分页非法状态过滤：文案含 99 与枚举。
+	status, api = env.Request(t, http.MethodGet,
+		"/mall/app/trade/order/page?pageNo=1&pageSize=10&status=99", memberToken, nil)
+	if status != http.StatusBadRequest || !strings.Contains(api.Msg, "99") ||
+		!strings.Contains(api.Msg, "0 待支付") {
+		t.Fatalf("C 端非法状态过滤应 400 且文案含 99 与枚举，实际 HTTP %d code %d msg %q",
+			status, api.Code, api.Msg)
+	}
+
+	// selected 非法值：文案含非法值与 0/1 期望。
+	status, api = env.Request(t, http.MethodPut, "/mall/app/cart/1/selected", memberToken,
+		map[string]any{"selected": 2})
+	if status != http.StatusBadRequest || !strings.Contains(api.Msg, "2") ||
+		!strings.Contains(api.Msg, "0") || !strings.Contains(api.Msg, "1") {
+		t.Fatalf("selected=2 应 400 且文案含非法值与 0/1，实际 HTTP %d code %d msg %q",
+			status, api.Code, api.Msg)
+	}
+}

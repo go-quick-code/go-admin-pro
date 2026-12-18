@@ -2,6 +2,7 @@ package service_test
 
 import (
 	"errors"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -117,8 +118,10 @@ func TestTradeValidateOrderItemCount(t *testing.T) {
 		if !ok || e.Status != 400 {
 			t.Fatalf("count=%d 应 400，实际 %v", count, err)
 		}
-		if !strings.Contains(err.Error(), "数量") {
-			t.Fatalf("文案应点名数量字段：%v", err)
+		for _, want := range []string{"数量", strconv.Itoa(count), "1", "999"} {
+			if !strings.Contains(err.Error(), want) {
+				t.Fatalf("count=%d 文案 %q 应含非法值/期望范围 %q", count, err.Error(), want)
+			}
 		}
 	}
 }

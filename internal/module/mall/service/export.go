@@ -8,7 +8,6 @@ import (
 	"github.com/go-quick-code/go-admin-pro/internal/module/mall/model"
 	mallrepo "github.com/go-quick-code/go-admin-pro/internal/module/mall/repository"
 	"github.com/go-quick-code/go-admin-pro/internal/pkg/excel"
-	"github.com/go-quick-code/go-admin-pro/internal/pkg/xerr"
 )
 
 // export.go 是管理列表 Excel 导出（docs/mall-mvp-spec.md §1 第 8 步「Excel
@@ -208,7 +207,7 @@ func (s *Service) ExportOrders(ctx context.Context, req *dto.AdminOrderPageReq) 
 	var status *int8
 	if req.Status != nil {
 		if !model.IsTradeOrderStatus(*req.Status) {
-			return nil, xerr.BadRequest("非法的订单状态过滤值")
+			return nil, orderStatusFilterError(*req.Status)
 		}
 		status = req.Status
 	}

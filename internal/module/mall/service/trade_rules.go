@@ -2,6 +2,7 @@ package service
 
 import (
 	"errors"
+	"fmt"
 
 	"github.com/go-quick-code/go-admin-pro/internal/module/mall/model"
 	"github.com/go-quick-code/go-admin-pro/internal/pkg/money"
@@ -58,15 +59,23 @@ func IsTerminalOrderStatus(status int8) bool {
 }
 
 // ValidateOrderItemCount 校验购买/加购数量：正整数且 ≤ MaxOrderItemCount
-// （400，文案点名数量字段与合法范围）。
+// （400，文案点名非法数量值与合法范围 1-999）。
 func ValidateOrderItemCount(count int) error {
 	if count <= 0 {
-		return xerr.BadRequest("数量必须为正整数")
+		return xerr.BadRequest(fmt.Sprintf("数量 %d 不合法：期望 1-%d 的正整数", count, MaxOrderItemCount))
 	}
 	if count > MaxOrderItemCount {
-		return xerr.BadRequest("数量不能超过 999")
+		return xerr.BadRequest(fmt.Sprintf("数量 %d 不合法：超过上限，期望 1-%d 的正整数", count, MaxOrderItemCount))
 	}
 	return nil
+}
+
+// orderStatusFilterError 订单状态过滤值非法（C 端分页/管理端分页/订单导出
+// 三处共用）的 400 文案：点名传入值与五态合法枚举。
+func orderStatusFilterError(status int8) error {
+	return xerr.BadRequest(fmt.Sprintf(
+		"订单状态过滤值 %d 不合法：期望 0 待支付 / 10 已支付 / 20 已完成 / 30 已取消 / 40 已关闭",
+		status))
 }
 
 // OrderItemLine 是金额试算的最小明细（下单/试算共用：现价 × 数量）。

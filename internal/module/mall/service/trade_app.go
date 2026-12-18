@@ -268,7 +268,7 @@ func (s *Service) AppPageOrders(ctx context.Context, userID int64, req *dto.AppO
 	var status *int8
 	if req.Status != nil {
 		if !model.IsTradeOrderStatus(*req.Status) {
-			return nil, 0, xerr.BadRequest("非法的订单状态过滤值")
+			return nil, 0, orderStatusFilterError(*req.Status)
 		}
 		status = req.Status
 	}
