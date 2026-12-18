@@ -33,8 +33,11 @@ type SPUSkuPropertyReq struct {
 // SPUSkuReq 是 SKU 保存项：单规格恰一条且 properties 空、多规格至少一条且
 // 每条至少一个规格项（结构校验见 service ValidateSPUSKUs 纯函数）。price
 // 非负（Money 口径）；stock 非负整数；first 主 SKU 标记（至多一个，零个由
-// 服务端默认首条）。
+// 服务端默认首条）。ID 可选（issue #191，稳定 SKU ID 增量保存）：创建必须
+// 为 0（非零 400）；更新时携带本 SPU 现存未删 SKU ID 则原地更新并保留行 ID，
+// 不带 ID 则新建；请求全部 SKU 均不带 ID 时走旧式全量替换。
 type SPUSkuReq struct {
+	ID          int64               `json:"id"`
 	Properties  []SPUSkuPropertyReq `json:"properties"`
 	Price       money.Money         `json:"price"`
 	MarketPrice *money.Money        `json:"marketPrice"`
@@ -62,7 +65,9 @@ type SPUSaveReq struct {
 }
 
 // SPUUpdateReq 修改 SPU（PUT /mall/product/spu，id 在 body）：字段全量覆盖，
-// SKU 集全量替换（旧 SKU 软删 + 新 SKU 批量落库，同事务）。
+// SKU 集按可选 ID 增量保存（携带现存 ID 原地更新、不带 ID 新建、未提交的
+// 现存 SKU 软删）；全部 SKU 都不带 ID 时走旧式全量替换（旧 SKU 软删 + 新
+// SKU 批量落库），同事务。
 type SPUUpdateReq struct {
 	ID int64 `json:"id" binding:"required"`
 	SPUSaveReq

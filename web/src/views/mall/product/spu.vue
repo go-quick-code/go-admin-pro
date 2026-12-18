@@ -247,10 +247,37 @@ function exportParams() {
 }
 const categoryTree = ref<any[]>([])
 const categoryFlat = ref<{ id: number; label: string }[]>([])
+// 列表分类搜索只列叶子分类：后端分类筛选为精确匹配，选非叶子分类必然
+// 查不到商品（商品只能挂叶子分类）。
+const categoryLeafOptions = ref<{ id: number; label: string }[]>([])
 const brands = ref<any[]>([])
 const properties = ref<any[]>([])
 const valueCache = ref<Record<number, any[]>>({})
 const brandOptions = computed(() => brands.value.map((b) => ({ label: b.name, value: b.id })))
+
+// 分类树一次遍历同时产出扁平列表（展示名解析）与叶子列表（搜索下拉只列
+// 叶子分类：后端分类筛选为精确匹配，选非叶子分类必然查不到商品）。
+function collectCategories(
+  nodes: any[],
+  prefix = '',
+): { flat: { id: number; label: string }[]; leaves: { id: number; label: string }[] } {
+  const flat: { id: number; label: string }[] = []
+  const leaves: { id: number; label: string }[] = []
+  for (const node of nodes || []) {
+    const label = prefix ? `${prefix} / ${node.name}` : node.name
+    const entry = { id: node.id, label }
+    flat.push(entry)
+    const children = Array.isArray(node.children) ? node.children : []
+    if (children.length === 0) {
+      leaves.push(entry)
+    } else {
+      const sub = collectCategories(children, label)
+      flat.push(...sub.flat)
+      leaves.push(...sub.leaves)
+    }
+  }
+  return { flat, leaves }
+}
 
 function categoryName(id: number) {
   return categoryFlat.value.find((c) => c.id === id)?.label || '-'
@@ -264,7 +291,7 @@ function brandName(id: number) {
 // 不会被模板解包，直接传 ref 会导致 v-for 迭代 Ref 本体）。
 const searchItems = computed(() => [
   { prop: 'name', label: '商品名称' },
-  { prop: 'categoryId', label: '分类', type: 'select', options: categoryFlat.value },
+  { prop: 'categoryId', label: '分类', type: 'select', options: categoryLeafOptions.value },
   { prop: 'brandId', label: '品牌', type: 'select', options: brandOptions.value },
   {
     prop: 'status',
@@ -295,6 +322,7 @@ const formItems = [
   { prop: 'name', label: '商品名称', required: true },
   { prop: 'specType', label: '规格类型', slot: true },
   { prop: 'marketPrice', label: '市场价', slot: true },
+  { prop: 'sort', label: '排序', type: 'number', min: 0, precision: 0 },
   { prop: 'picUrl', label: '主图 URL' },
   { prop: 'sliderPicUrls', label: '轮播图', slot: true },
   { prop: 'detail', label: '图文详情', type: 'textarea' },
@@ -392,6 +420,15 @@ function splitLines(text: string): string[] {
     .filter(Boolean)
 }
 
+// 稳定 SKU ID（spec §3，issue #196）：仅更新时携带回显的现存 SKU ID，
+// 创建不带 ID；切换单/多规格或新加 SKU 的草稿没有 ID，提交自然走不带
+// ID 的全量替换语义（后端 #191 支持可选 ID 增量保存）。
+function skuIdPayload(sku: any, mode: 'create' | 'update') {
+  if (mode !== 'update') return {}
+  const id = Number(sku?.id)
+  return Number.isInteger(id) && id > 0 ? { id } : {}
+}
+
 function normalizeSubmit(payload: any, mode: 'create' | 'update') {
   const out: any = { ...payload }
   // 上下架只走独立端点（PUT :id/status）；表单不携带状态位。
@@ -400,12 +437,16 @@ function normalizeSubmit(payload: any, mode: 'create' | 'update') {
   if (out.brandId === '' || out.brandId == null) out.brandId = 0
   const specType = Number(out.specType) === 1 ? 1 : 0
   out.specType = specType
-  // SKU 集全量替换：裁剪为最小结构（规格只留 ID 引用；快照名称服务端写定）。
+  const sort = Number(out.sort)
+  out.sort = Number.isFinite(sort) ? Math.max(0, Math.trunc(sort)) : 0
+  // SKU 裁剪为最小结构（规格只留 ID 引用；快照名称服务端写定）；编辑保留
+  // 现存 SKU 的稳定 ID，未携带 ID 的行由后端新建。
   const skus = Array.isArray(out.skus) ? out.skus : []
   if (specType === 0) {
     const single = skus[0] || emptySku()
     out.skus = [
       {
+        ...skuIdPayload(single, mode),
         price: single.price || '0.00',
         ...(single.marketPrice ? { marketPrice: single.marketPrice } : {}),
         picUrl: single.picUrl || '',
@@ -417,6 +458,7 @@ function normalizeSubmit(payload: any, mode: 'create' | 'update') {
     //（例如只选了属性的半截规格行被悄悄删掉）。全部原样提交，由后端
     // ValidateSPUSKUs / 规格引用校验返回明确的 400 文案。
     out.skus = skus.map((s: any) => ({
+      ...skuIdPayload(s, mode),
       properties: (Array.isArray(s.properties) ? s.properties : []).map((p: any) => ({
         propertyId: p.propertyId || 0,
         valueId: p.valueId || 0,
@@ -448,22 +490,24 @@ async function toggleStatus(row: any) {
 onMounted(async () => {
   // 分类树（叶子校验在后端 400 提示）与品牌/属性清单：租户内全量（MVP
   // 规模可控，取前 200 条）；属性值按需懒加载（ensureValues）。
-  const [tree, brandPage, propPage] = await Promise.all([
+  // 逐请求容错：单个数据源失败不拖垮其余数据源，页面仍可用已加载的数据。
+  const [treeResult, brandResult, propResult] = await Promise.allSettled([
     treeProductCategories(),
     pageBrands({ pageNo: 1, pageSize: 200 }),
     pageProperties({ pageNo: 1, pageSize: 200 }),
   ])
-  categoryTree.value = tree || []
-  const flat: { id: number; label: string }[] = []
-  for (const root of categoryTree.value) {
-    flat.push({ id: root.id, label: root.name })
-    for (const child of root.children || []) {
-      flat.push({ id: child.id, label: `${root.name} / ${child.name}` })
-    }
+  if (treeResult.status === 'fulfilled') {
+    categoryTree.value = treeResult.value || []
+    const { flat, leaves } = collectCategories(categoryTree.value)
+    categoryFlat.value = flat
+    categoryLeafOptions.value = leaves
   }
-  categoryFlat.value = flat
-  brands.value = brandPage.list || []
-  properties.value = propPage.list || []
+  if (brandResult.status === 'fulfilled') {
+    brands.value = brandResult.value?.list || []
+  }
+  if (propResult.status === 'fulfilled') {
+    properties.value = propResult.value?.list || []
+  }
 })
 </script>
 

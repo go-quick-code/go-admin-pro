@@ -162,3 +162,140 @@ func TestSeedJobsRepeatIsIdempotentWithStatuses(t *testing.T) {
 	assertCount(t, db, &inframodel.Job{}, int64(len(seed.JobSpecs)), "定时任务（重复 seed）")
 	assertSeededJobStatuses(t, db)
 }
+
+// TestSeedJobsBackfillKeepsMutatedAndSoftDeletedRowsSingle 补种幂等全字段场景
+// （spec §5.7 / issue #193）：默认租户既有行无论显示名/参数/cron/重试/启停/
+// 备注如何变化，或已软删，重复 seed 都不补插、不复用、不覆盖；仅缺失规格补插；
+// 默认租户下每个 handler_name 始终只有一行。
+func TestSeedJobsBackfillKeepsMutatedAndSoftDeletedRowsSingle(t *testing.T) {
+	db := newSeedUnitDB(t)
+	if err := seed.Run(db, false); err != nil {
+		t.Fatalf("首次 seed 失败: %v", err)
+	}
+	if len(seed.JobSpecs) < 3 {
+		t.Fatalf("种子规格不足 3 条，无法覆盖改名/软删/缺失场景：%d", len(seed.JobSpecs))
+	}
+	mutatedSpec := seed.JobSpecs[0]
+	softDeletedSpec := seed.JobSpecs[1]
+	missingSpec := seed.JobSpecs[2]
+
+	// 既有行：管理员改写全部可改字段。
+	mutatedName := "管理员改名的任务"
+	if err := tenant.Skip(db).Model(&inframodel.Job{}).
+		Where("tenant_id = 1 AND handler_name = ?", mutatedSpec.HandlerName).
+		Updates(map[string]any{
+			"name":            mutatedName,
+			"handler_param":   "admin-param",
+			"cron_expression": "0 0 2 * * *",
+			"retry_count":     5,
+			"status":          inframodel.JobStatusRunning,
+			"remark":          "管理员备注",
+		}).Error; err != nil {
+		t.Fatalf("修改既有任务模拟管理员变更: %v", err)
+	}
+	// 既有行：管理员软删。
+	if err := tenant.Skip(db).
+		Where("tenant_id = 1 AND handler_name = ?", softDeletedSpec.HandlerName).
+		Delete(&inframodel.Job{}).Error; err != nil {
+		t.Fatalf("软删既有任务: %v", err)
+	}
+	// 缺失规格：物理删除模拟存量库升级前尚无该处理器。
+	if err := tenant.Skip(db).Unscoped().
+		Where("tenant_id = 1 AND handler_name = ?", missingSpec.HandlerName).
+		Delete(&inframodel.Job{}).Error; err != nil {
+		t.Fatalf("物理删除缺失规格模拟旧库: %v", err)
+	}
+
+	if err := seed.Run(db, false); err != nil {
+		t.Fatalf("存量库升级 seed 失败: %v", err)
+	}
+	if err := seed.Run(db, false); err != nil {
+		t.Fatalf("重复 seed 失败: %v", err)
+	}
+
+	// 1) 改过名/参数/cron/状态/备注的既有行保持管理员值，未被补插覆盖。
+	var mutatedRows []inframodel.Job
+	if err := tenant.Skip(db).Unscoped().Where(
+		"tenant_id = 1 AND handler_name = ?", mutatedSpec.HandlerName,
+	).Find(&mutatedRows).Error; err != nil {
+		t.Fatalf("读取改名任务: %v", err)
+	}
+	if len(mutatedRows) != 1 {
+		t.Fatalf("handler_name %s 应恰有 1 行，实际 %d", mutatedSpec.HandlerName, len(mutatedRows))
+	}
+	mutated := mutatedRows[0]
+	if mutated.Name != mutatedName ||
+		mutated.HandlerParam != "admin-param" ||
+		mutated.CronExpression != "0 0 2 * * *" ||
+		mutated.RetryCount != 5 ||
+		mutated.Status != inframodel.JobStatusRunning ||
+		mutated.Remark != "管理员备注" {
+		t.Fatalf("既有行不应被补种覆盖：%+v", mutated)
+	}
+
+	// 2) 软删行不复活、也不重复插入。
+	var softScoped, softUnscoped int64
+	if err := tenant.Skip(db).Model(&inframodel.Job{}).
+		Where("tenant_id = 1 AND handler_name = ?", softDeletedSpec.HandlerName).
+		Count(&softScoped).Error; err != nil {
+		t.Fatalf("统计在册软删任务: %v", err)
+	}
+	if err := tenant.Skip(db).Unscoped().Model(&inframodel.Job{}).
+		Where("tenant_id = 1 AND handler_name = ?", softDeletedSpec.HandlerName).
+		Count(&softUnscoped).Error; err != nil {
+		t.Fatalf("统计含软删任务: %v", err)
+	}
+	if softScoped != 0 || softUnscoped != 1 {
+		t.Fatalf("软删任务应保持 0 在册 / 1 含软删，实际 %d / %d", softScoped, softUnscoped)
+	}
+
+	// 3) 缺失处理器补插一行且字段与规格投影一致。
+	var insertedRows []inframodel.Job
+	if err := tenant.Skip(db).Unscoped().Where(
+		"tenant_id = 1 AND handler_name = ?", missingSpec.HandlerName,
+	).Find(&insertedRows).Error; err != nil {
+		t.Fatalf("读取补插任务: %v", err)
+	}
+	if len(insertedRows) != 1 {
+		t.Fatalf("handler_name %s 应补插 1 行，实际 %d", missingSpec.HandlerName, len(insertedRows))
+	}
+	inserted := insertedRows[0]
+	if inserted.Name != missingSpec.Name ||
+		inserted.HandlerParam != missingSpec.HandlerParam ||
+		inserted.CronExpression != missingSpec.CronExpression ||
+		inserted.Status != missingSpec.Status ||
+		inserted.Remark != missingSpec.Remark {
+		t.Fatalf("补插任务字段应等于规格投影：%+v（规格 %+v）", inserted, missingSpec)
+	}
+
+	// 4) 默认租户下每个规格 handler_name 恒为一行，且无重复 handler_name。
+	var duplicateHandlers []string
+	if err := tenant.Skip(db).Unscoped().Model(&inframodel.Job{}).
+		Where("tenant_id = 1").
+		Group("handler_name").Having("COUNT(*) > 1").
+		Pluck("handler_name", &duplicateHandlers).Error; err != nil {
+		t.Fatalf("检查默认租户重复 handler_name: %v", err)
+	}
+	if len(duplicateHandlers) != 0 {
+		t.Fatalf("默认租户存在重复 handler_name：%v", duplicateHandlers)
+	}
+	for _, spec := range seed.JobSpecs {
+		var count int64
+		if err := tenant.Skip(db).Unscoped().Model(&inframodel.Job{}).
+			Where("tenant_id = 1 AND handler_name = ?", spec.HandlerName).
+			Count(&count).Error; err != nil {
+			t.Fatalf("统计 handler_name %s: %v", spec.HandlerName, err)
+		}
+		if count != 1 {
+			t.Fatalf("handler_name %s 在默认租户应恰有 1 行，实际 %d", spec.HandlerName, count)
+		}
+	}
+	var total int64
+	if err := tenant.Skip(db).Unscoped().Model(&inframodel.Job{}).
+		Where("tenant_id = 1").Count(&total).Error; err != nil {
+		t.Fatalf("统计默认租户任务总数: %v", err)
+	}
+	if total != int64(len(seed.JobSpecs)) {
+		t.Fatalf("默认租户任务总数应为规格数 %d，实际 %d", len(seed.JobSpecs), total)
+	}
+}

@@ -1,9 +1,11 @@
 //go:build integration
 
-// mall 库存回补 × SPU 全量替换回归测试（PR #184 审查 P1 修复回归）：
+// mall 库存回补 × SPU 全量替换回归测试（PR #184 审查 P1 修复回归；issue
+// #191 起全不带 SKU ID 的旧式保存仍走全量替换路径）：
 //
-//	UpdateProductSPU 对 SKU 集做全量替换（每次保存都软删全部旧 SKU，无
-//	「被订单引用禁改」守卫）。修复前 RestoreSKUStock 的 WHERE 带
+//	旧式 UpdateProductSPU 对 SKU 集做全量替换（全部 SKU 不带 ID 时保存都软删
+//	全部旧 SKU，无「被订单引用禁改」守卫；#191 增量保存下未提交的现存 SKU
+//	同样被无条件软删）。修复前 RestoreSKUStock 的 WHERE 带
 //	`deleted_at IS NULL`，在途订单引用的旧 SKU 被软删后回补恒 0 行 →
 //	C 端/管理端取消永久 409「商品库存回补失败」、超时关单 job 中断——
 //	在途订单永久卡死。修复后回补是簿记动作不过滤软删（按 id+tenant 定位，

@@ -59,7 +59,7 @@ const columns = [
 const formItems = [
   { prop: 'parentId', label: '上级分类', slot: true },
   { prop: 'name', label: '分类名称', required: true, placeholder: '同级唯一，如 手机' },
-  { prop: 'sort', label: '排序', type: 'number' },
+  { prop: 'sort', label: '排序', type: 'number', min: 0, precision: 0 },
   { prop: 'status', label: '状态', type: 'radio', options: statusOptions },
 ]
 
@@ -69,7 +69,12 @@ const api = {
   list: treeProductCategories,
   create: createProductCategory,
   update: updateProductCategory,
-  remove: deleteProductCategory,
+  remove: async (id: number) => {
+    await deleteProductCategory(id)
+    // 删除成功后立即刷新分类树（父级选择树不再残留已删分类）；树刷新
+    // 失败不阻断 ProTable 的删除成功提示与列表刷新。
+    await loadCategoryTree().catch(() => {})
+  },
 }
 
 async function loadCategoryTree() {

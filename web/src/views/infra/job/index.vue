@@ -100,7 +100,15 @@ const searchItems = [
 
 const formItems = computed(() => [
   { prop: 'name', label: '任务名称', required: true },
-  { prop: 'handlerName', label: '任务处理器', type: 'select', options: handlerOptions.value, required: true },
+  // 处理器名创建后不可修改（spec §5.7）：编辑弹窗只读展示，创建仍可从已注册处理器选择。
+  {
+    prop: 'handlerName',
+    label: '任务处理器',
+    type: 'select',
+    options: handlerOptions.value,
+    required: true,
+    disabledOn: 'update',
+  },
   { prop: 'handlerParam', label: '任务参数' },
   {
     prop: 'cronExpression',
