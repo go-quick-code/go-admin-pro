@@ -383,6 +383,11 @@ func (s *Service) UpdateJob(ctx context.Context, req *dto.JobUpdateReq) error {
 	if err := s.ensureJobHandlerAllowed(ctx, req.HandlerName); err != nil {
 		return err
 	}
+	// 处理器名创建后不可修改（spec §5.7）：种子补种以 (默认租户, handler_name)
+	// 为自然键，允许改名会让补种重复插入。既有权限/注册校验序在前，保持原结果。
+	if req.HandlerName != job.HandlerName {
+		return xerr.BadRequest("任务处理器创建后不可修改")
+	}
 	job.Name = req.Name
 	job.HandlerName = req.HandlerName
 	job.HandlerParam = req.HandlerParam

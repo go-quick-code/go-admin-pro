@@ -107,6 +107,7 @@
             v-else-if="!item.type || item.type === 'input'"
             v-model="form[item.prop]"
             clearable
+            :disabled="item.disabled || item.disabledOn === mode"
             :placeholder="`请输入${item.label}`"
           />
           <el-input
@@ -114,6 +115,7 @@
             v-model="form[item.prop]"
             type="password"
             show-password
+            :disabled="item.disabled || item.disabledOn === mode"
             :placeholder="`请输入${item.label}`"
           />
           <el-input
@@ -121,18 +123,21 @@
             v-model="form[item.prop]"
             type="textarea"
             :rows="3"
+            :disabled="item.disabled || item.disabledOn === mode"
             :placeholder="`请输入${item.label}`"
           />
           <el-input-number
             v-else-if="item.type === 'number'"
             v-model="form[item.prop]"
             :min="0"
+            :disabled="item.disabled || item.disabledOn === mode"
             style="width: 100%"
           />
           <el-select
             v-else-if="item.type === 'select'"
             v-model="form[item.prop]"
             clearable
+            :disabled="item.disabled || item.disabledOn === mode"
             style="width: 100%"
             :placeholder="`请选择${item.label}`"
           >
@@ -148,6 +153,7 @@
             v-model="form[item.prop]"
             multiple
             clearable
+            :disabled="item.disabled || item.disabledOn === mode"
             style="width: 100%"
             :placeholder="`请选择${item.label}`"
           >
@@ -158,8 +164,16 @@
               :value="opt.value"
             />
           </el-select>
-          <el-switch v-else-if="item.type === 'switch'" v-model="form[item.prop]" />
-          <el-radio-group v-else-if="item.type === 'radio'" v-model="form[item.prop]">
+          <el-switch
+            v-else-if="item.type === 'switch'"
+            v-model="form[item.prop]"
+            :disabled="item.disabled || item.disabledOn === mode"
+          />
+          <el-radio-group
+            v-else-if="item.type === 'radio'"
+            v-model="form[item.prop]"
+            :disabled="item.disabled || item.disabledOn === mode"
+          >
             <el-radio v-for="opt in item.options || []" :key="String(opt.value)" :value="opt.value">
               {{ opt.label }}
             </el-radio>
@@ -169,6 +183,7 @@
             v-model="form[item.prop]"
             type="datetime"
             value-format="YYYY-MM-DD HH:mm:ss"
+            :disabled="item.disabled || item.disabledOn === mode"
             style="width: 100%"
           />
           <el-tree-select
@@ -178,6 +193,7 @@
             :props="item.treeProps || { label: 'name', value: 'id', children: 'children' }"
             check-strictly
             clearable
+            :disabled="item.disabled || item.disabledOn === mode"
             style="width: 100%"
             :placeholder="`请选择${item.label}`"
           />
