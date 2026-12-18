@@ -53,6 +53,43 @@ func TestValidateSPUName(t *testing.T) {
 	}
 }
 
+// TestValidateSPUDetail 图文详情按 UTF-8 字节数不超过 65535 校验：空值允许，
+// 恰好 65535 字节（含多字节中文）允许，超过 1 字节即 400 并说明字节数与上限。
+func TestValidateSPUDetail(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		detail string
+	}{
+		{"空值", ""},
+		{"ASCII 恰好 65535 字节", strings.Repeat("a", 65535)},
+		{"中文恰好 65535 字节", strings.Repeat("商", 21845)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := mallservice.ValidateSPUDetail(tc.detail); err != nil {
+				t.Fatalf("%s 不应报错: %v", tc.name, err)
+			}
+		})
+	}
+	for _, tc := range []struct {
+		name   string
+		detail string
+	}{
+		{"ASCII 超 1 字节", strings.Repeat("a", 65536)},
+		{"中文超 1 字节（按字节非 rune）", strings.Repeat("商", 21845) + "a"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := mallservice.ValidateSPUDetail(tc.detail)
+			if err == nil || !strings.Contains(err.Error(), "65535") ||
+				!strings.Contains(err.Error(), "字节") || !strings.Contains(err.Error(), "图文详情") {
+				t.Fatalf("%s 应 400 并说明字节上限，实际 %v", tc.name, err)
+			}
+			if e, ok := xerr.As(err); !ok || e.Status != 400 {
+				t.Fatalf("%s 应为 400 业务错误，实际 %v", tc.name, err)
+			}
+		})
+	}
+}
+
 // TestValidateSPUStatusAndSpecType 上下架状态与规格类型枚举表。
 func TestValidateSPUStatusAndSpecType(t *testing.T) {
 	for _, status := range []int8{mallmodel.ProductSPUStatusOff, mallmodel.ProductSPUStatusOn} {
@@ -215,6 +252,8 @@ func TestValidateSPUSKUs(t *testing.T) {
 			[]mallservice.SkuRuleInput{std16g}, ""},
 		{"规格项重复", mallmodel.ProductSpecTypeMulti,
 			[]mallservice.SkuRuleInput{{Properties: []mallservice.PropertyValueRef{red, red}}}, "重复"},
+		{"同 SKU 同属性不同值", mallmodel.ProductSpecTypeMulti,
+			[]mallservice.SkuRuleInput{{Properties: []mallservice.PropertyValueRef{red, blue}}}, "属性"},
 		{"主 SKU 多个", mallmodel.ProductSpecTypeMulti,
 			[]mallservice.SkuRuleInput{{Properties: []mallservice.PropertyValueRef{red}, First: true},
 				{Properties: []mallservice.PropertyValueRef{blue}, First: true}}, "主 SKU"},
@@ -230,6 +269,71 @@ func TestValidateSPUSKUs(t *testing.T) {
 			}
 			if err == nil || !strings.Contains(err.Error(), tc.wantMsg) {
 				t.Fatalf("报错 %v 应含 %q", err, tc.wantMsg)
+			}
+			if e, ok := xerr.As(err); !ok || e.Status != 400 {
+				t.Fatalf("应为 400 业务错误，实际 %v", err)
+			}
+		})
+	}
+}
+
+// TestValidateSPUSKUsDuplicateCombination 同一 SPU 下两个 SKU 的规格项集合
+// 完全相同（按属性 ID 与属性值 ID 比较、忽略项顺序）→ 400 并指明冲突的两条
+// SKU；组合不同（值或属性项不同）正常放行。单规格不适用。
+func TestValidateSPUSKUsDuplicateCombination(t *testing.T) {
+	red := mallservice.PropertyValueRef{PropertyID: 1, ValueID: 11}
+	blue := mallservice.PropertyValueRef{PropertyID: 1, ValueID: 12}
+	std := mallservice.PropertyValueRef{PropertyID: 2, ValueID: 21}
+
+	// 组合不同：不同值、或规格项集合不同，均合法。
+	for _, tc := range []struct {
+		name string
+		skus []mallservice.SkuRuleInput
+	}{
+		{"单属性不同值", []mallservice.SkuRuleInput{
+			{Properties: []mallservice.PropertyValueRef{red}},
+			{Properties: []mallservice.PropertyValueRef{blue}},
+		}},
+		{"多属性不同值", []mallservice.SkuRuleInput{
+			{Properties: []mallservice.PropertyValueRef{red, std}},
+			{Properties: []mallservice.PropertyValueRef{blue, std}},
+		}},
+		{"规格项集合不同", []mallservice.SkuRuleInput{
+			{Properties: []mallservice.PropertyValueRef{red, std}},
+			{Properties: []mallservice.PropertyValueRef{red}},
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := mallservice.ValidateSPUSKUs(mallmodel.ProductSpecTypeMulti, tc.skus); err != nil {
+				t.Fatalf("组合不同不应报错: %v", err)
+			}
+		})
+	}
+
+	// 组合相同：同序与乱序（忽略规格项顺序）均 400，文案指明两条冲突 SKU。
+	for _, tc := range []struct {
+		name string
+		skus []mallservice.SkuRuleInput
+	}{
+		{"组合相同同序", []mallservice.SkuRuleInput{
+			{Properties: []mallservice.PropertyValueRef{red, std}},
+			{Properties: []mallservice.PropertyValueRef{red, std}},
+		}},
+		{"组合相同乱序", []mallservice.SkuRuleInput{
+			{Properties: []mallservice.PropertyValueRef{red, std}},
+			{Properties: []mallservice.PropertyValueRef{std, red}},
+		}},
+		{"第三条与第一条冲突", []mallservice.SkuRuleInput{
+			{Properties: []mallservice.PropertyValueRef{red}},
+			{Properties: []mallservice.PropertyValueRef{blue}},
+			{Properties: []mallservice.PropertyValueRef{red}},
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := mallservice.ValidateSPUSKUs(mallmodel.ProductSpecTypeMulti, tc.skus)
+			if err == nil || !strings.Contains(err.Error(), "SKU 规格组合重复") ||
+				!strings.Contains(err.Error(), "第 1 条") {
+				t.Fatalf("重复组合应 400 并指明冲突 SKU 序号，实际 %v", err)
 			}
 			if e, ok := xerr.As(err); !ok || e.Status != 400 {
 				t.Fatalf("应为 400 业务错误，实际 %v", err)

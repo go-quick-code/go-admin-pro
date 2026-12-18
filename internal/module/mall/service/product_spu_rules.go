@@ -3,6 +3,8 @@ package service
 import (
 	"fmt"
 	"math"
+	"sort"
+	"strconv"
 	"strings"
 	"unicode/utf8"
 
@@ -13,16 +15,19 @@ import (
 )
 
 // product_spu_rules.go 是商品 SPU/SKU 字段级与结构级校验的纯函数（issue
-// #177，docs/mall-mvp-spec.md §3.2/§4；照 product_rules.go/member_rules.go
-// 形状）：
-//   - SPU：名称必填 ≤128（rune 口径）、上下架状态枚举 0 下架 / 1 上架、
-//     规格类型枚举 0 单规格 / 1 多规格、市场价格非负（Money 口径）；
+// #177，docs/mall-mvp-spec.md §3.2/§4；issue #195 补齐规格重复与详情字节
+// 防线，docs/mall-review-followup-spec.md §5.4/§5.5；照
+// product_rules.go/member_rules.go 形状）：
+//   - SPU：名称必填 ≤128（rune 口径）、图文详情 UTF-8 字节数 ≤65535（TEXT
+//     上限，空值允许）、上下架状态枚举 0 下架 / 1 上架、规格类型枚举 0 单
+//     规格 / 1 多规格、市场价格非负（Money 口径）；
 //   - SKU：售价必须 > 0（0 元订单无法支付）、划线价非负（Money）、库存
 //     非负整数（[0, MaxInt32]，DB 列 int 上限）、结构（单规格恰一空
-//     properties SKU / 多规格至少一 SKU 且每条至少一个规格项、规格项
-//     (propertyId,valueId) 去重、主 SKU 至多一个——零个由服务端默认首条，
-//     见 service/product_spu.go）、稳定 SKU ID（创建不得携带非零 ID、更新
-//     同一请求非零 ID 不重复，#191）；
+//     properties SKU / 多规格至少一 SKU 且每条至少一个规格项、同一 SKU 内
+//     同一属性 ID 不得重复、同一 SPU 下两个 SKU 的规格项集合不得完全相同
+//     （按属性 ID 与属性值 ID 比较、忽略项顺序）、主 SKU 至多一个——零个由
+//     服务端默认首条，见 service/product_spu.go）、稳定 SKU ID（创建不得
+//     携带非零 ID、更新同一请求非零 ID 不重复，#191）；
 //   - 删除约束谓词：SPU「有订单引用禁删」（计数由 repo.CountOrdersBySPU
 //     提供，T6 trade_order 落地前恒 0——照 T3 countSPUsByCategory 模式预留
 //     接线点）、品牌「被 SPU 引用禁删」（T4 接线 T3 预留）。
@@ -58,6 +63,21 @@ func ValidateSPUName(name string) error {
 	}
 	if utf8.RuneCountInString(name) > 128 {
 		return xerr.BadRequest("商品名称不能超过 128 字")
+	}
+	return nil
+}
+
+// SPUDetailMaxBytes 是 SPU 图文详情列（MySQL TEXT）的 UTF-8 字节上限。
+const SPUDetailMaxBytes = 65535
+
+// ValidateSPUDetail 校验 SPU 图文详情按 UTF-8 字节数不超过 65535（TEXT 上限）：
+// 空值允许；超限 400（在落库前拦截，避免数据库报 1406 变 500）；创建与更新
+// 共用同一口径。中文按 UTF-8 字节数而非 rune 数计。
+func ValidateSPUDetail(detail string) error {
+	if len(detail) > SPUDetailMaxBytes {
+		return xerr.BadRequest(fmt.Sprintf(
+			"图文详情过长：当前 %d 字节，UTF-8 编码后不能超过 %d 字节（期望不超过 %d 字节）",
+			len(detail), SPUDetailMaxBytes, SPUDetailMaxBytes))
 	}
 	return nil
 }
@@ -114,8 +134,10 @@ func ValidateSKUStock(stock int) error {
 // ValidateSPUSKUs 校验 SPU 的 SKU 集合结构（spec §3.2「spec_type（单规格/
 // 多规格）」+ SKU properties 形状）：
 //   - 单规格：恰一条 SKU 且 properties 为空（价格/库存挂唯一 SKU）；
-//   - 多规格：至少一条 SKU，每条至少一个规格项，同一 SKU 内 (propertyId,
-//     valueId) 不得重复（重复即同规格变体重复报价）；
+//   - 多规格：至少一条 SKU，每条至少一个规格项，同一 SKU 内同一属性 ID 不得
+//     出现多次（即使属性值不同，重复即同一属性多值冲突变体），同一 SPU 下
+//     两个 SKU 的规格项集合不得完全相同（按属性 ID 与属性值 ID 比较、忽略
+//     规格项顺序；重复即同规格变体重复报价）；错误文案指明冲突 SKU 序号；
 //   - 主 SKU（first）至多一个——零个合法，服务端默认首条为主 SKU（前端
 //     不选也能落库，展示口径稳定）。
 //
@@ -141,13 +163,25 @@ func ValidateSPUSKUs(specType int8, skus []SkuRuleInput) error {
 			if len(sku.Properties) == 0 {
 				return xerr.BadRequest(fmt.Sprintf("第 %d 条 SKU 未设置规格项：多规格商品每条 SKU 至少一个规格项", i+1))
 			}
-			seen := make(map[PropertyValueRef]struct{}, len(sku.Properties))
+			seenProps := make(map[int64]struct{}, len(sku.Properties))
 			for _, ref := range sku.Properties {
-				if _, dup := seen[ref]; dup {
-					return xerr.BadRequest(fmt.Sprintf("第 %d 条 SKU 规格项重复（propertyId=%d valueId=%d）", i+1, ref.PropertyID, ref.ValueID))
+				if _, dup := seenProps[ref.PropertyID]; dup {
+					return xerr.BadRequest(fmt.Sprintf(
+						"第 %d 条 SKU 规格项重复：属性 propertyId=%d 出现多次（同一 SKU 每个属性只能出现一次）",
+						i+1, ref.PropertyID))
 				}
-				seen[ref] = struct{}{}
+				seenProps[ref.PropertyID] = struct{}{}
 			}
+		}
+		seenCombos := make(map[string]int, len(skus))
+		for i, sku := range skus {
+			key := skuPropertySetKey(sku.Properties)
+			if first, dup := seenCombos[key]; dup {
+				return xerr.BadRequest(fmt.Sprintf(
+					"第 %d 条与第 %d 条 SKU 规格组合重复：规格项集合完全相同（按属性 ID 与属性值 ID 比较，忽略顺序）",
+					first+1, i+1))
+			}
+			seenCombos[key] = i
 		}
 	}
 	firstCount := 0
@@ -160,6 +194,28 @@ func ValidateSPUSKUs(specType int8, skus []SkuRuleInput) error {
 		return xerr.BadRequest(fmt.Sprintf("主 SKU（first）只能有一个，实际 %d 个", firstCount))
 	}
 	return nil
+}
+
+// skuPropertySetKey 把 SKU 规格项集合规约为与项顺序无关的比较键（按属性 ID、
+// 属性值 ID 排序后拼接）；同 SKU 内属性 ID 已去重，键相同即属性值组合完全
+// 相同。调用方传入的切片不被修改。
+func skuPropertySetKey(refs []PropertyValueRef) string {
+	pairs := make([]PropertyValueRef, len(refs))
+	copy(pairs, refs)
+	sort.Slice(pairs, func(i, j int) bool {
+		if pairs[i].PropertyID != pairs[j].PropertyID {
+			return pairs[i].PropertyID < pairs[j].PropertyID
+		}
+		return pairs[i].ValueID < pairs[j].ValueID
+	})
+	var b strings.Builder
+	for _, p := range pairs {
+		b.WriteString(strconv.FormatInt(p.PropertyID, 10))
+		b.WriteByte('=')
+		b.WriteString(strconv.FormatInt(p.ValueID, 10))
+		b.WriteByte(';')
+	}
+	return b.String()
 }
 
 // ValidateSPUSKUCreateIDs 校验创建 SPU 的 SKU 保存项均不携带 SKU ID：创建时
