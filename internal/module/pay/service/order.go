@@ -414,7 +414,9 @@ func (s *Service) PayByWallet(ctx context.Context, req channel.OrderReq) error {
 //  2. success_time + 渠道回执（channel_code/order_no/user_id/extension_id）；
 //  3. extension 置成功（末次回调原文落 channel_notify_data）；
 //  4. 建商户回调任务（type=1，data_id=订单 ID，notify_url 下单快照，
-//     max_notify_times=9，next_notify_time=now；job 消费是 #134）；
+//     max_notify_times=9，next_notify_time=now；job 消费是 #134）；回调
+//     地址为空时跳过建任务——无外部回调端点（如 mall 进程内联动），避免
+//     fail-closed SSRF 守卫把空地址任务变成永不结束的重试死任务；
 //  5. 业务联动扩展点（#136 充值入账注册于 New；后续票经
 //     SetOrderSuccessHandler 追加）——认领后同事务执行，任一失败整体回滚。
 //
@@ -433,19 +435,21 @@ func (s *Service) paymentSuccessTx(ctx context.Context, tx *payrepo.Repository, 
 	if err := tx.UpdateExtensionResult(ctx, tenantID, ext.ID, model.ExtensionStatusSuccess, "", "", notifyData); err != nil {
 		return false, err
 	}
-	task := &model.NotifyTask{
-		AppID:           order.AppID,
-		Type:            model.NotifyTypePayment,
-		DataID:          order.ID,
-		MerchantOrderID: order.MerchantOrderID,
-		Status:          model.NotifyTaskStatusWaiting,
-		NotifyURL:       order.NotifyURL,
-		NextNotifyTime:  &successTime,
-		NotifyTimes:     0,
-		MaxNotifyTimes:  model.NotifyTaskMaxTimes,
-	}
-	if err := tx.InsertNotifyTask(ctx, task); err != nil {
-		return false, err
+	if trimString(order.NotifyURL) != "" {
+		task := &model.NotifyTask{
+			AppID:           order.AppID,
+			Type:            model.NotifyTypePayment,
+			DataID:          order.ID,
+			MerchantOrderID: order.MerchantOrderID,
+			Status:          model.NotifyTaskStatusWaiting,
+			NotifyURL:       order.NotifyURL,
+			NextNotifyTime:  &successTime,
+			NotifyTimes:     0,
+			MaxNotifyTimes:  model.NotifyTaskMaxTimes,
+		}
+		if err := tx.InsertNotifyTask(ctx, task); err != nil {
+			return false, err
+		}
 	}
 	// 业务联动扩展点（#136 充值入账等）：认领成功后同事务执行，任一失败
 	// 整体回滚（订单认领/extension/任务一并回滚，回调可安全重试）。

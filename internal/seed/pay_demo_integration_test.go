@@ -102,7 +102,7 @@ func TestIntegrationPayDemoSeed(t *testing.T) {
 		Transfers:     1, // 提现审批转账
 		Wallets:       1, // admin 演示钱包（懒创建；mall 演示链路走 mock 渠道，不建钱包）
 		WalletTxs:     6, // 充值/充值退款/充值/支付/支付退款/转账
-		NotifyTasks:   9, // 4×支付 + 3×退款 + 1×转账 + 1×mall 演示支付回调（issue #183；mall 应用回调地址为空，投递无消费方）
+		NotifyTasks:   8, // 4×支付 + 3×退款 + 1×转账（PR #184 审查修复：mall 应用回调地址为空，支付成功跳过建任务）
 		Sequences:     4, // ZF/TK/ZZ/LS 各一个日期键（mall 订单号走 mall_sequence，不占 pay_sequence）
 	}
 	if first != want {
@@ -383,9 +383,9 @@ func assertPayDemoLedgerReplay(t *testing.T, db *gorm.DB) {
 
 // assertPayDemoNotifyTasks 校验回调任务：演示应用（app_id=5001）名下 8 行
 // （4 支付 + 3 退款 + 1 转账），全部有待投递回调地址（make run-demo 后由回调
-// job 投递、demo 联动幂等应答）。mall 挂单应用（5011，issue #183 mall 演示
-// 支付回调任务，回调地址为空、投递无消费方）是另一消费方的 footprint，
-// 不在本断言域（mall 演示任务由 mall_demo_integration_test.go 覆盖）。
+// job 投递、demo 联动幂等应答）。mall 挂单应用（5011）回调地址为空，支付成功
+// 按 PR #184 审查修复口径跳过建任务（进程内联动无外部回调端点），mall 演示
+// 订单无回调任务由 mall_demo_integration_test.go 覆盖。
 // 状态不断言（测试环境调度器可能已投递一轮，见文件头注释）。
 func assertPayDemoNotifyTasks(t *testing.T, db *gorm.DB) {
 	t.Helper()
