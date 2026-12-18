@@ -12,6 +12,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"strings"
 	"testing"
 
 	"github.com/go-quick-code/go-admin-pro/internal/testutil"
@@ -181,5 +182,39 @@ func TestIntegrationAppAddressOwnershipAndValidation(t *testing.T) {
 	status, api := env.Request(t, http.MethodPost, "/mall/app/address", tokenA, appAddrBody("cap21", 0))
 	if status != http.StatusConflict {
 		t.Fatalf("第 21 条：HTTP %d code %d msg %q，期望 409", status, api.Code, api.Msg)
+	}
+}
+
+// TestIntegrationAppAddressIsDefaultValidation 地址新增/更新 isDefault 枚举
+// 校验：只收 0/1，非法值 400 点名值与期望且不落库。
+func TestIntegrationAppAddressIsDefaultValidation(t *testing.T) {
+	env := testutil.NewIntegrationEnv(t)
+	token := appRegisterOK(t, env, "13890001024")
+
+	for _, bad := range []int8{2, -1} {
+		status, api := env.Request(t, http.MethodPost, "/mall/app/address", token, appAddrBody("bad", bad))
+		if status != http.StatusBadRequest || api.Code != 400 {
+			t.Fatalf("新增 isDefault=%d：HTTP %d code %d msg %q，期望 400", bad, status, api.Code, api.Msg)
+		}
+		want := fmt.Sprintf("isDefault %d 不合法：期望 0 否 / 1 是", bad)
+		if !strings.Contains(api.Msg, want) {
+			t.Fatalf("新增 isDefault=%d 文案应含 %q，实际 %q", bad, want, api.Msg)
+		}
+	}
+	if list := appAddressList(t, env, token); len(list) != 0 {
+		t.Fatalf("非法 isDefault 新增不应落库，实际 %d 条", len(list))
+	}
+
+	id := appCreateAddress(t, env, token, appAddrBody("valid", 0))
+	status, api := env.Request(t, http.MethodPut, fmt.Sprintf("/mall/app/address/%d", id), token, appAddrBody("hijack", 2))
+	if status != http.StatusBadRequest || api.Code != 400 {
+		t.Fatalf("更新 isDefault=2：HTTP %d code %d msg %q，期望 400", status, api.Code, api.Msg)
+	}
+	if want := "isDefault 2 不合法：期望 0 否 / 1 是"; !strings.Contains(api.Msg, want) {
+		t.Fatalf("更新 isDefault=2 文案应含 %q，实际 %q", want, api.Msg)
+	}
+	list := appAddressList(t, env, token)
+	if len(list) != 1 || list[0]["receiverName"] != "收件人-valid" || list[0]["isDefault"] != float64(1) {
+		t.Fatalf("非法 isDefault 更新不应落库：%v", list)
 	}
 }

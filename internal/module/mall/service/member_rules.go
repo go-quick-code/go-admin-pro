@@ -98,6 +98,14 @@ func ValidateLevelExperience(experience int) error {
 	return nil
 }
 
+// ValidateAddressDefault 校验收货地址默认位枚举：0 否 / 1 是。
+func ValidateAddressDefault(isDefault int8) error {
+	if isDefault != 0 && isDefault != 1 {
+		return xerr.BadRequest(fmt.Sprintf("isDefault %d 不合法：期望 0 否 / 1 是", isDefault))
+	}
+	return nil
+}
+
 // ValidateAddressInput 校验收货地址输入（C 端新增/更新共用，规格 §3.1
 // member_address 列宽口径）：四项省市县+详址非空且不超列宽，联系人/手机号
 // 同宽；手机号复用会员 mobile 规则（同一 C 端身份标识，口径不分叉）。

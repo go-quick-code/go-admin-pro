@@ -238,6 +238,9 @@ func (s *Service) AppCreateAddress(ctx context.Context, memberID int64, req *dto
 	if err := ValidateAddressInput(req.ReceiverName, req.ReceiverMobile, req.Province, req.City, req.District, req.Detail); err != nil {
 		return nil, err
 	}
+	if err := ValidateAddressDefault(req.IsDefault); err != nil {
+		return nil, err
+	}
 	count, err := s.repo.CountAddressesByUser(ctx, memberID)
 	if err != nil {
 		return nil, err
@@ -277,6 +280,9 @@ func (s *Service) AppCreateAddress(ctx context.Context, memberID int64, req *dto
 // → 白名单列更新（is_default=0 的更新不清他人默认位——谓词只打本行）。
 func (s *Service) AppUpdateAddress(ctx context.Context, memberID, id int64, req *dto.AppAddressSaveReq) error {
 	if err := ValidateAddressInput(req.ReceiverName, req.ReceiverMobile, req.Province, req.City, req.District, req.Detail); err != nil {
+		return err
+	}
+	if err := ValidateAddressDefault(req.IsDefault); err != nil {
 		return err
 	}
 	if _, err := s.findAppAddress(ctx, memberID, id); err != nil {
