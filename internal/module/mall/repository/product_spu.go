@@ -13,11 +13,11 @@ import (
 //
 // 两表全部租户级（插件自动隔离）；SPU 删除是软删，唯一键 UNIQUE(tenant_id,
 // name) 不含 deleted_at（照 member_level 先例：软删行保持占位，同名不可
-// 重建）。SKU 无独立删除端点：SPU 创建/更新（全量替换 SKU 集）与删除
-//（级联软删）事务内收口。引用计数（分类/品牌被 SPU 引用、SPU 被订单引用）
-// 是删除守卫的查询点：软删 SPU 不算引用（gorm 零值条件自动过滤）；
-// CountOrdersBySPU 在 T6 trade_order 落地前恒返 0（照 T3 countSPUsByCategory
-// 预留谓词模式，表随 T6 建后接线真实计数）。
+// 重建）。SKU 无独立删除端点：SPU 创建/更新（稳定 SKU ID 增量保存或旧式
+// 全量替换）与删除（级联软删）事务内收口。引用计数（分类/品牌被 SPU 引用、
+// SPU 被订单引用）是删除守卫的查询点：软删 SPU 不算引用（gorm 零值条件自动
+// 过滤）；CountOrdersBySPU 在 T6 trade_order 落地前恒返 0（照 T3
+// countSPUsByCategory 预留谓词模式，表随 T6 建后接线真实计数）。
 
 // ---------- 商品 SPU ----------
 
@@ -144,10 +144,29 @@ func (r *Repository) CreateSKUs(ctx context.Context, rows []model.ProductSKU) er
 	return r.db.WithContext(ctx).Create(&rows).Error
 }
 
-// DeleteSKUsBySPU 软删 SPU 名下全部未删 SKU（SPU 更新全量替换 SKU 集与
-// SPU 删除级联，service 层事务内调用；gorm 软删自动补 deleted_at）。
+// UpdateSKUFields 按列更新 SPU 名下指定 SKU（issue #191 稳定 SKU ID 增量保存：
+// 携带现存 SKU ID 的提交项原地更新并保留行 ID）。WHERE 带 spu_id 谓词兜底
+// 归属；租户插件自动追加 tenant_id，gorm 软删条件排除已软删行。
+func (r *Repository) UpdateSKUFields(ctx context.Context, spuID, id int64, fields map[string]any) error {
+	return r.db.WithContext(ctx).Model(&model.ProductSKU{}).
+		Where("id = ? AND spu_id = ?", id, spuID).Updates(fields).Error
+}
+
+// DeleteSKUsBySPU 软删 SPU 名下全部未删 SKU（SPU 旧式全量替换 SKU 集与 SPU
+// 删除级联，service 层事务内调用；gorm 软删自动补 deleted_at）。
 func (r *Repository) DeleteSKUsBySPU(ctx context.Context, spuID int64) error {
 	return r.db.WithContext(ctx).Delete(&model.ProductSKU{}, "spu_id = ?", spuID).Error
+}
+
+// DeleteSKUsByIDs 软删 SPU 名下指定 SKU（issue #191 稳定 SKU ID 增量保存：
+// 未出现在本次提交中的现存 SKU 无条件软删；空 ID 集直接返回）。
+func (r *Repository) DeleteSKUsByIDs(ctx context.Context, spuID int64, ids []int64) error {
+	if len(ids) == 0 {
+		return nil
+	}
+	return r.db.WithContext(ctx).
+		Where("spu_id = ? AND id IN ?", spuID, ids).
+		Delete(&model.ProductSKU{}).Error
 }
 
 // ListSKUsByIDs 按 ID 批量查 SKU（下单/加购校验：成交快照取现值；租户插件

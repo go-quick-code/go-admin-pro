@@ -21,7 +21,8 @@ import (
 //     非负整数（[0, MaxInt32]，DB 列 int 上限）、结构（单规格恰一空
 //     properties SKU / 多规格至少一 SKU 且每条至少一个规格项、规格项
 //     (propertyId,valueId) 去重、主 SKU 至多一个——零个由服务端默认首条，
-//     见 service/product_spu.go）；
+//     见 service/product_spu.go）、稳定 SKU ID（创建不得携带非零 ID、更新
+//     同一请求非零 ID 不重复，#191）；
 //   - 删除约束谓词：SPU「有订单引用禁删」（计数由 repo.CountOrdersBySPU
 //     提供，T6 trade_order 落地前恒 0——照 T3 countSPUsByCategory 模式预留
 //     接线点）、品牌「被 SPU 引用禁删」（T4 接线 T3 预留）。
@@ -161,6 +162,33 @@ func ValidateSPUSKUs(specType int8, skus []SkuRuleInput) error {
 	return nil
 }
 
+// ValidateSPUSKUCreateIDs 校验创建 SPU 的 SKU 保存项均不携带 SKU ID：创建时
+// SKU 尚未存在，非零 ID 一律 400（issue #191，规格 §3）。
+func ValidateSPUSKUCreateIDs(ids []int64) error {
+	for i, id := range ids {
+		if id != 0 {
+			return xerr.BadRequest(fmt.Sprintf("创建商品时 SKU 不能携带 ID（第 %d 条 SKU 的 id=%d）", i+1, id))
+		}
+	}
+	return nil
+}
+
+// ValidateSPUSKUUpdateIDs 校验更新 SPU 的 SKU ID 不重复（忽略 0——0 表示新建；
+// 全部为 0 走旧式全量替换，恒合法）。重复 ID 一律 400（issue #191，规格 §3）。
+func ValidateSPUSKUUpdateIDs(ids []int64) error {
+	seen := make(map[int64]int, len(ids))
+	for i, id := range ids {
+		if id == 0 {
+			continue
+		}
+		if first, dup := seen[id]; dup {
+			return xerr.BadRequest(fmt.Sprintf("SKU ID 重复：第 %d 条与第 %d 条 SKU 均为 id=%d", first+1, i+1, id))
+		}
+		seen[id] = i
+	}
+	return nil
+}
+
 // SPUDeleteGuard 是 SPU 删除约束的输入快照（引用计数由调用方查询，纯函数
 // 只做判定）。
 type SPUDeleteGuard struct {
@@ -172,7 +200,7 @@ type SPUDeleteGuard struct {
 // ValidateSPUDelete 校验 SPU 删除约束（spec §4「删除约束：有订单引用不可删」）：
 // 返回 nil 表示可删，否则 409。被订单引用的 SPU 禁删（订单项成交快照之外，
 // 售后/对账要按 spu_id 回查主数据）。SKU 不拦删除：删除事务级联软删全部
-// SKU（SKU 只经 SPU 创建/全量替换产生，无独立删除端点；不变量要求每 SPU
+// SKU（SKU 只经 SPU 创建/更新保存产生，无独立删除端点；不变量要求每 SPU
 // 至少一条 SKU，拦「有 SKU」会让 SPU 永不可删——级联口径见 repo.DeleteSKUsBySPU）。
 func ValidateSPUDelete(guard SPUDeleteGuard) error {
 	if guard.OrderCount > 0 {

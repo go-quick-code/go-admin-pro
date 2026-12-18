@@ -22,8 +22,9 @@
 //   - 商品主数据（product_category/brand/property/property_value，#176）：
 //     分类两级树（叶子才可挂 SPU）、品牌/属性值唯一、删除守卫；C 端只可见
 //     上架 SPU（product_app.go）。
-//   - SPU/SKU（product_spu/product_sku，#177）：单/多规格、SKU 集合全量替换、
-//     规格名快照服务端写定、上下架是购买边界、有订单引用不可删。
+//   - SPU/SKU（product_spu/product_sku，#177/#191）：单/多规格、稳定 SKU ID
+//     增量保存（全不带 ID 走旧式全量替换）、规格名快照服务端写定、上下架是
+//     购买边界、有订单引用不可删。
 //   - 交易（trade_cart/trade_order/trade_order_item，#179/#180）：购物车合并
 //     数量、下单即扣库存（行锁条件 UPDATE）+ 成交快照 + SO 编号、取消/关单
 //     回补、超时关单 job（#182）；订单状态机纯函数校验。

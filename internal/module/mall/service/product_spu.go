@@ -15,15 +15,20 @@ import (
 )
 
 // product_spu.go 是商品 SPU/SKU 的管理端业务（issue #177，
-// docs/mall-mvp-spec.md §3.2/§4）：
+// docs/mall-mvp-spec.md §3.2/§4；issue #191 稳定 SKU ID 增量保存，
+// docs/mall-review-followup-spec.md §3）：
 //   - 分页（分类/品牌/状态/关键词过滤）与详情（含 SKU 列表，主 SKU 恒首位）；
 //   - 创建：category 必须存在（404）且为叶子分类（400）、brand 选填（非 0
 //     必须存在，404）、name 租户内唯一（撞键 409）、SKU 结构纯函数校验
 //    （单规格恰一空 properties SKU / 多规格至少一 SKU）、规格引用的属性值
 //     必须存在且归属对应属性（400，repo 查询）——SKU 名称快照由服务端反查
-//     写入（客户端只收 ID，名称不采纳）；SPU+SKU 同事务落库。
-//   - 更新：字段全量覆盖 + SKU 集全量替换（旧 SKU 软删 + 新 SKU 落库，同
-//     事务）；上下架独立端点（PUT :id/status，0 下架 / 1 上架）。
+//     写入（客户端只收 ID，名称不采纳）；携带非零 SKU ID → 400；SPU+SKU
+//     同事务落库。
+//   - 更新：字段全量覆盖 + SKU 集增量/全量保存（同事务）：至少一个 SKU 带
+//     ID 时按稳定 SKU ID 增量保存（现存 ID 原地更新保留行 ID、不带 ID 新建、
+//     未提交的现存 SKU 软删，携带失效/跨租户/重复 ID 400）；全部不带 ID 时
+//     走旧式全量替换（软删全部旧 SKU 后新建）；上下架独立端点（PUT :id/status，
+//     0 下架 / 1 上架）。
 //   - 删除：守卫「被订单引用禁删」（repo.CountOrdersBySPU，T6 trade_order
 //     落地前恒 0——照 T3 countSPUsByCategory 预留谓词模式）+ 事务内级联软删
 //     全部 SKU（SKU 无独立删除端点，不可孤儿）。
@@ -75,11 +80,15 @@ func (s *Service) GetProductSPU(ctx context.Context, id int64) (*model.ProductSP
 }
 
 // CreateProductSPU 创建 SPU：校验归属（分类叶子 400 / 分类品牌存在 404）、
-// 名称唯一（撞键 409）、SKU 结构（纯函数）与规格引用（属性值存在且归属，
-// 400）；SPU+SKU 同事务落库，事务内自动回填 SPU ID。
+// 名称唯一（撞键 409）、SKU 不得携带非零 ID（400）、SKU 结构（纯函数）与
+// 规格引用（属性值存在且归属，400）；SPU+SKU 同事务落库，事务内自动回填
+// SPU ID。
 func (s *Service) CreateProductSPU(ctx context.Context, req *dto.SPUSaveReq) (*model.ProductSPU, error) {
 	normalized, err := s.normalizeSPUReq(ctx, req)
 	if err != nil {
+		return nil, err
+	}
+	if err := ValidateSPUSKUCreateIDs(skuRequestIDs(req.Skus)); err != nil {
 		return nil, err
 	}
 	skus, err := s.buildSKUs(ctx, req.SpecType, req.Skus)
@@ -118,8 +127,16 @@ func (s *Service) CreateProductSPU(ctx context.Context, req *dto.SPUSaveReq) (*m
 }
 
 // UpdateProductSPU 修改 SPU（id 在 body，与 CRM/ProTable 一致）：字段全量
-// 覆盖 + SKU 集全量替换（同事务：旧 SKU 软删 → 新 SKU 批量落库）。名称
-// 唯一键兜底并发冲突；规格引用重新校验（全量替换语义下旧引用不豁免）。
+// 覆盖 + SKU 集增量/全量替换（同事务）：
+//   - 全部 SKU 都不带 ID：旧式全量替换（软删全部旧 SKU → 新 SKU 批量落库），
+//     既有调用方与测试保持兼容；
+//   - 至少一个 SKU 带 ID：携带的本 SPU 现存未删 SKU ID 原地更新并保留行 ID，
+//     不带 ID 的提交项新建，未提交的现存 SKU 无条件软删（待支付订单取消/
+//     超时关单仍按订单项 SKU ID 回补旧行，旧行不再可售）；不存在/属其它
+//     SPU/跨租户/已软删统一 400「SKU 不属于该商品」，同请求重复 ID → 400。
+//
+// 名称唯一键兜底并发冲突；规格引用重新校验（旧引用不豁免）。SKU ID 归属
+// 校验与行变更在同一事务内完成（issue #191，docs/mall-review-followup-spec.md §3）。
 func (s *Service) UpdateProductSPU(ctx context.Context, req *dto.SPUUpdateReq) error {
 	row, err := s.findSPU(ctx, req.ID)
 	if err != nil {
@@ -133,6 +150,8 @@ func (s *Service) UpdateProductSPU(ctx context.Context, req *dto.SPUUpdateReq) e
 	if err != nil {
 		return err
 	}
+	ids := skuRequestIDs(req.Skus)
+	incremental := hasNonZeroSKURequestID(ids)
 	fields := map[string]any{
 		"category_id":     normalized.categoryID,
 		"brand_id":        normalized.brandID,
@@ -148,17 +167,28 @@ func (s *Service) UpdateProductSPU(ctx context.Context, req *dto.SPUUpdateReq) e
 		fields["status"] = normalized.status
 	}
 	err = s.repo.Transaction(ctx, func(tx *mallrepo.Repository) error {
+		if incremental {
+			if err := validateExistingSPUSKUs(ctx, tx, row.ID, skus); err != nil {
+				return err
+			}
+			if err := ValidateSPUSKUUpdateIDs(ids); err != nil {
+				return err
+			}
+		}
 		if err := tx.UpdateSPUFields(ctx, row.ID, fields); err != nil {
 			return err
 		}
-		if err := tx.DeleteSKUsBySPU(ctx, row.ID); err != nil {
-			return err
+		if !incremental {
+			if err := tx.DeleteSKUsBySPU(ctx, row.ID); err != nil {
+				return err
+			}
+			for i := range skus {
+				skus[i].SPUID = row.ID
+				skus[i].TenantID = row.TenantID
+			}
+			return tx.CreateSKUs(ctx, skus)
 		}
-		for i := range skus {
-			skus[i].SPUID = row.ID
-			skus[i].TenantID = row.TenantID
-		}
-		return tx.CreateSKUs(ctx, skus)
+		return updateSPUSKUsIncremental(ctx, tx, row.ID, row.TenantID, skus)
 	})
 	if err != nil {
 		if mallrepo.IsDuplicateEntry(err) {
@@ -167,6 +197,91 @@ func (s *Service) UpdateProductSPU(ctx context.Context, req *dto.SPUUpdateReq) e
 		return err
 	}
 	return nil
+}
+
+// validateExistingSPUSKUs 校验增量更新提交项携带的 SKU ID 均属于当前 SPU、
+// 未软删且属于当前租户：失效（不存在/其它 SPU/跨租户/已软删）统一 400
+// 「SKU 不属于该商品」，不区分存在性（租户插件与 gorm 软删条件分别屏蔽跨
+// 租户/已软删行）。
+func validateExistingSPUSKUs(ctx context.Context, tx *mallrepo.Repository, spuID int64, skus []model.ProductSKU) error {
+	ids := make([]int64, 0, len(skus))
+	seen := make(map[int64]struct{}, len(skus))
+	for _, sku := range skus {
+		if sku.ID == 0 {
+			continue
+		}
+		if _, ok := seen[sku.ID]; ok {
+			continue
+		}
+		seen[sku.ID] = struct{}{}
+		ids = append(ids, sku.ID)
+	}
+	rows, err := tx.ListSKUsByIDs(ctx, ids)
+	if err != nil {
+		return err
+	}
+	owned := make(map[int64]struct{}, len(rows))
+	for _, r := range rows {
+		if r.SPUID == spuID {
+			owned[r.ID] = struct{}{}
+		}
+	}
+	for _, sku := range skus {
+		if sku.ID == 0 {
+			continue
+		}
+		if _, ok := owned[sku.ID]; !ok {
+			return xerr.BadRequest("SKU 不属于该商品")
+		}
+	}
+	return nil
+}
+
+// updateSPUSKUsIncremental 执行稳定 SKU ID 增量写入：携带现存 ID 的行原地
+// 更新（保留行 ID），不带 ID 的行新建，未提交的现存 SKU 无条件软删。
+func updateSPUSKUsIncremental(
+	ctx context.Context,
+	tx *mallrepo.Repository,
+	spuID, tenantID int64,
+	skus []model.ProductSKU,
+) error {
+	submitted := make(map[int64]struct{}, len(skus))
+	newSKUs := make([]model.ProductSKU, 0, len(skus))
+	for i := range skus {
+		sku := &skus[i]
+		if sku.ID != 0 {
+			submitted[sku.ID] = struct{}{}
+			fields := map[string]any{
+				"properties":   []byte(sku.Properties),
+				"price":        sku.Price,
+				"market_price": sku.MarketPrice,
+				"pic_url":      sku.PicURL,
+				"stock":        sku.Stock,
+				"first":        sku.First,
+			}
+			if err := tx.UpdateSKUFields(ctx, spuID, sku.ID, fields); err != nil {
+				return err
+			}
+			continue
+		}
+		sku.SPUID = spuID
+		sku.TenantID = tenantID
+		newSKUs = append(newSKUs, *sku)
+	}
+	existing, err := tx.ListSKUsBySPU(ctx, spuID)
+	if err != nil {
+		return err
+	}
+	omitted := make([]int64, 0)
+	for _, old := range existing {
+		if _, keep := submitted[old.ID]; !keep {
+			omitted = append(omitted, old.ID)
+		}
+	}
+	if err := tx.DeleteSKUsByIDs(ctx, spuID, omitted); err != nil {
+		return err
+	}
+	return tx.CreateSKUs(ctx, newSKUs)
 }
 
 // UpdateProductSPUStatus 上下架（PUT :id/status）：0 下架 / 1 上架，双向
@@ -386,16 +501,39 @@ func (s *Service) buildSKUs(ctx context.Context, specType int8, reqs []dto.SPUSk
 			// 多规格全未指定主 SKU：首条兜底。
 			first = 1
 		}
-		skus = append(skus, model.ProductSKU{
+		skuRow := model.ProductSKU{
 			Properties:  json.RawMessage(properties),
 			Price:       req.Price,
 			MarketPrice: marketPrice,
 			PicURL:      req.PicURL,
 			Stock:       req.Stock,
 			First:       first,
-		})
+		}
+		// 更新路径携带的现存 SKU ID（创建/旧式全量替换恒 0）。
+		skuRow.ID = req.ID
+		skus = append(skus, skuRow)
 	}
 	return skus, nil
+}
+
+// skuRequestIDs 收集 SKU 保存项携带的 ID（0 表示新建/未携带）。
+func skuRequestIDs(reqs []dto.SPUSkuReq) []int64 {
+	ids := make([]int64, len(reqs))
+	for i, req := range reqs {
+		ids[i] = req.ID
+	}
+	return ids
+}
+
+// hasNonZeroSKURequestID 报告 SKU 保存项是否存在非零 SKU ID：全零请求走
+// 旧式全量替换语义，否则走稳定 SKU ID 增量保存。
+func hasNonZeroSKURequestID(ids []int64) bool {
+	for _, id := range ids {
+		if id != 0 {
+			return true
+		}
+	}
+	return false
 }
 
 // skuMarketPrice 取 SKU 划线价，未填（nil）默认 0.00。
