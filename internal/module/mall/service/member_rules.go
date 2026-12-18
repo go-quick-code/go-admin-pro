@@ -14,7 +14,8 @@ import (
 // docs/mall-mvp-spec.md §3.1/§4；照 crm contact_rules.go 形状）：
 //   - 手机号必填且为 11 位大陆手机号（C 端注册/登录身份，T2 复用同一规则）；
 //   - 密码选填（管理端创建可不设，C 端注册自设；更新时空值 = 不改密码），
-//     填了须 6–64 位——bcrypt 哈希不收明文，明文只在校验后立即散列；
+//     填了须 6–64 位（按 rune 计）且不超过 bcrypt 的 72 字节上限——bcrypt
+//     哈希不收明文，明文只在校验后立即散列；
 //   - 状态枚举 0 启用 / 1 停用（数值对齐芋道 CommonStatusEnum）。
 //
 // 非法值一律 400，文案说清字段与期望格式（CODING_STANDARDS「错误与文案」）。
@@ -37,20 +38,34 @@ func ValidateMemberMobile(mobile string) error {
 	return nil
 }
 
+// bcryptMaxPasswordBytes 是 bcrypt 单次可哈希的密码字节上限（25 个汉字即
+// 75 字节，rune 长度合规也可能超过该上限，必须在散列前拦截）。
+const bcryptMaxPasswordBytes = 72
+
+// validatePasswordByteLimit 校验密码字节数不超过 bcrypt 上限（文案不暴露
+// 底层实现名，只点名实际字节数与期望上限）。
+func validatePasswordByteLimit(trimmed string) error {
+	if len(trimmed) > bcryptMaxPasswordBytes {
+		return xerr.BadRequest(fmt.Sprintf("密码过长（%d 字节）：最多 %d 字节（约 %d 个汉字）",
+			len(trimmed), bcryptMaxPasswordBytes, bcryptMaxPasswordBytes/3))
+	}
+	return nil
+}
+
 // ValidateMemberPassword 校验会员密码：选填（空/纯空白 = 不设密码或不改），
-// 非空须 6–64 位。
+// 非空须 6–64 位（rune 口径）且不超过 72 字节（bcrypt 上限）。
 func ValidateMemberPassword(password string) error {
 	trimmed := strings.TrimSpace(password)
 	if trimmed == "" {
 		return nil
 	}
-	if len(trimmed) < 6 {
+	if utf8.RuneCountInString(trimmed) < 6 {
 		return xerr.BadRequest("密码至少 6 位")
 	}
-	if len(trimmed) > 64 {
+	if utf8.RuneCountInString(trimmed) > 64 {
 		return xerr.BadRequest("密码不能超过 64 位")
 	}
-	return nil
+	return validatePasswordByteLimit(trimmed)
 }
 
 // ValidateMemberStatus 校验会员状态枚举：0 启用 / 1 停用。

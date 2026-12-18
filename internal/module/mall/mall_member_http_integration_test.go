@@ -300,3 +300,37 @@ func TestIntegrationMemberStatusAndLevelIDValidation(t *testing.T) {
 		t.Fatalf("非法更新后会员状态/等级不应变化：%s", api.Data)
 	}
 }
+
+// TestIntegrationMemberPasswordLength 管理端密码长度：rune 口径 6–64 且
+// bcrypt 字节上限 72 字节；超字节上限 400 点名实际字节与上限，不落库。
+func TestIntegrationMemberPasswordLength(t *testing.T) {
+	env := testutil.NewIntegrationEnv(t)
+	token := env.Login(t, "admin", "123456")
+
+	tooLong := strings.Repeat("密", 30) // 90 字节
+	status, api := env.Request(t, http.MethodPost, "/mall/member", token, map[string]any{
+		"mobile": "13800000801", "password": tooLong,
+	})
+	if status != http.StatusBadRequest || api.Code != 400 {
+		t.Fatalf("管理端 30 个中文密码：HTTP %d code %d msg %q，期望 400", status, api.Code, api.Msg)
+	}
+	if !strings.Contains(api.Msg, "90 字节") || !strings.Contains(api.Msg, "72 字节") {
+		t.Fatalf("管理端超字节密码文案应点名 90 字节与上限 72 字节，实际 %q", api.Msg)
+	}
+	status, api = env.Request(t, http.MethodGet, "/mall/member/page?mobile=13800000801&pageNo=1&pageSize=10", token, nil)
+	mustOK(t, "超字节密码创建后分页检查", status, api)
+	if list := mallPageList(t, api); len(list) != 0 {
+		t.Fatalf("超字节密码创建不应落库，实际查到 %v", list)
+	}
+
+	// 24 个汉字恰 72 字节（bcrypt 上限内）→ 创建成功且可验证。
+	boundary := strings.Repeat("密", 24)
+	created := mallCreateMember(t, env, token, map[string]any{
+		"mobile": "13800000802", "password": boundary,
+	})
+	id := int64(created["id"].(float64))
+	hash := memberHashFromDB(t, env, id)
+	if err := bcrypt.CompareHashAndPassword([]byte(hash), []byte(boundary)); err != nil {
+		t.Fatalf("72 字节边界密码应可被 bcrypt 验证：%v", err)
+	}
+}

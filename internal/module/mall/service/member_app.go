@@ -68,7 +68,7 @@ func (s *Service) AppRegister(ctx context.Context, req *dto.AppRegisterReq) (*dt
 	}
 	hash, err := bcrypt.GenerateFromPassword([]byte(req.Password), bcrypt.DefaultCost)
 	if err != nil {
-		return nil, xerr.BadRequest("密码处理失败：" + err.Error())
+		return nil, xerr.Internal(err)
 	}
 	// 默认等级「普通会员」按 level=1 查询（spec §7 裁决 2/T5 任务口径）：
 	// 种子行「普通会员 level=1」在默认租户恒存在；管理员停用/删除后注册落
@@ -205,7 +205,8 @@ const (
 )
 
 // ValidateMemberAppPassword 校验 C 端注册密码：必填，6–32 位（rune 口径，
-// 照 ValidateLevelName 的 utf8mb4 字符计——中文字符不被字节长度误伤）。
+// 照 ValidateLevelName 的 utf8mb4 字符计——中文字符不被字节长度误伤），且
+// 不超过 bcrypt 的 72 字节上限（25 个汉字 = 75 字节须拦截）。
 func ValidateMemberAppPassword(password string) error {
 	trimmed := strings.TrimSpace(password)
 	if trimmed == "" {
@@ -217,7 +218,7 @@ func ValidateMemberAppPassword(password string) error {
 	if utf8.RuneCountInString(trimmed) > appPasswordMaxLen {
 		return xerr.BadRequest("密码不能超过 32 位")
 	}
-	return nil
+	return validatePasswordByteLimit(trimmed)
 }
 
 // ---------- C 端收货地址自助（规格 §4；写入唯一入口，管理端 T1 只读）----------

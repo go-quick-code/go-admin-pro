@@ -441,3 +441,42 @@ func TestIntegrationAppRateLimit(t *testing.T) {
 		t.Fatalf("浏览桶满应 429，实际 HTTP %d code %d msg %q", status, api.Code, api.Msg)
 	}
 }
+
+// TestIntegrationAppPasswordLength C 端注册密码长度：rune 6–32 且 bcrypt
+// 字节上限 72；25 个汉字 75 字节 400 且文案不暴露 bcrypt，4 个汉字 400，
+// 正常 6–32 位仍成功。
+func TestIntegrationAppPasswordLength(t *testing.T) {
+	env := testutil.NewIntegrationEnv(t)
+
+	toLong := strings.Repeat("密", 25) // 75 字节，25 rune 仍在 6–32 内
+	status, api := appRegister(t, env, map[string]any{"mobile": "13890005001", "password": toLong})
+	if status != http.StatusBadRequest || api.Code != 400 {
+		t.Fatalf("C 端 25 个中文密码：HTTP %d code %d msg %q，期望 400", status, api.Code, api.Msg)
+	}
+	if !strings.Contains(api.Msg, "75 字节") || !strings.Contains(api.Msg, "72 字节") {
+		t.Fatalf("C 端超字节密码文案应点名 75 字节与上限 72 字节，实际 %q", api.Msg)
+	}
+	if strings.Contains(api.Msg, "bcrypt") {
+		t.Fatalf("C 端密码文案不得暴露 bcrypt：%q", api.Msg)
+	}
+
+	status, api = appRegister(t, env, map[string]any{"mobile": "13890005002", "password": "密码六位"})
+	if status != http.StatusBadRequest || api.Code != 400 {
+		t.Fatalf("C 端 4 个汉字密码：HTTP %d code %d msg %q，期望 400", status, api.Code, api.Msg)
+	}
+
+	var count int64
+	if err := tenant.Skip(env.DB).Model(&mallmodel.MemberUser{}).
+		Where("mobile IN ?", []string{"13890005001", "13890005002"}).Count(&count).Error; err != nil {
+		t.Fatalf("统计非法注册落库行：%v", err)
+	}
+	if count != 0 {
+		t.Fatalf("非法密码注册不应落库，实际 %d 行", count)
+	}
+
+	// 正常 6–32 位（含 24 个汉字 72 字节边界）仍可注册成功。
+	status, api = appRegister(t, env, map[string]any{"mobile": "13890005003", "password": "pass123456"})
+	mustOK(t, "正常密码注册", status, api)
+	status, api = appRegister(t, env, map[string]any{"mobile": "13890005004", "password": strings.Repeat("密", 24)})
+	mustOK(t, "72 字节边界中文密码注册", status, api)
+}

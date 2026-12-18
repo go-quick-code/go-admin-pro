@@ -52,7 +52,7 @@ func TestValidateMemberMobile(t *testing.T) {
 // TestValidateMemberPassword 会员密码校验表：选填（管理端可不设密码，C 端
 // 注册自设），填了须 6–64 位；空串与纯空白放行（更新语义 = 不改密码）。
 func TestValidateMemberPassword(t *testing.T) {
-	for _, password := range []string{"", "   ", "123456", strings.Repeat("p", 64)} {
+	for _, password := range []string{"", "   ", "123456", strings.Repeat("p", 64), strings.Repeat("密", 24)} {
 		if err := mallservice.ValidateMemberPassword(password); err != nil {
 			t.Fatalf("合法密码 %q 不应报错: %v", password, err)
 		}
@@ -64,6 +64,7 @@ func TestValidateMemberPassword(t *testing.T) {
 	}{
 		{"过短", "12345", "至少 6 位"},
 		{"超长", strings.Repeat("p", 65), "64 位"},
+		{"中文超字节上限", strings.Repeat("密", 25), "72 字节"},
 		{"纯空白带内容边界", "  12  ", "至少 6 位"},
 	}
 	for _, tc := range cases {
@@ -100,8 +101,10 @@ func TestValidateMemberAppPassword(t *testing.T) {
 		{"空密码", "", "不能为空"},
 		{"纯空白", "   ", "不能为空"},
 		{"过短", "12345", "至少 6 位"},
+		{"中文四字过短", "密码六位", "至少 6 位"},
 		{"超长", strings.Repeat("p", 33), "32 位"},
 		{"中文按 rune 计", strings.Repeat("密", 33), "32 位"},
+		{"中文 25 字超 72 字节", strings.Repeat("密", 25), "75 字节"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -111,6 +114,9 @@ func TestValidateMemberAppPassword(t *testing.T) {
 			}
 			if !strings.Contains(err.Error(), tc.wantMsg) {
 				t.Fatalf("报错 %q 应含 %q", err.Error(), tc.wantMsg)
+			}
+			if strings.Contains(err.Error(), "bcrypt") {
+				t.Fatalf("密码长度报错不应暴露 bcrypt 实现细节：%q", err.Error())
 			}
 			e, ok := xerr.As(err)
 			if !ok || e.Status != 400 {

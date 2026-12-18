@@ -259,7 +259,7 @@ func (s *Service) normalizeSPUReq(ctx context.Context, req *dto.SPUSaveReq, self
 	}
 	slider, err := marshalStringSlice(req.SliderPicURLs)
 	if err != nil {
-		return nil, xerr.BadRequest("轮播图 URL 序列化失败：" + err.Error())
+		return nil, xerr.Internal(err)
 	}
 	return &spuNormalized{
 		categoryID:    category.ID,

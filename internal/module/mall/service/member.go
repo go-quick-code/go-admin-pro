@@ -178,7 +178,7 @@ func (s *Service) validateMemberReq(ctx context.Context, req *dto.MemberSaveReq)
 	if password := trimString(req.Password); password != "" {
 		hash, err := bcrypt.GenerateFromPassword([]byte(password), bcrypt.DefaultCost)
 		if err != nil {
-			return nil, "", xerr.BadRequest("密码处理失败：" + err.Error())
+			return nil, "", xerr.Internal(err)
 		}
 		passwordHash = string(hash)
 	}
