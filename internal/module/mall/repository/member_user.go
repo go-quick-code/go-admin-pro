@@ -4,6 +4,7 @@ import (
 	"context"
 
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 
 	"github.com/go-quick-code/go-admin-pro/internal/module/mall/model"
 	"github.com/go-quick-code/go-admin-pro/internal/pkg/web"
@@ -34,6 +35,25 @@ func (r *Repository) FindMemberByID(ctx context.Context, id int64) (*model.Membe
 		return nil, err
 	}
 	return &row, nil
+}
+
+// LockMemberForUpdate 事务内对会员行加排他锁（SELECT ... FOR UPDATE），作为
+// 该会员收货地址集合的互斥锁：地址数量上限、首地址默认判定、默认位互斥清旧
+// 与删除顶位等跨行不变量必须先持有这把锁，再读取/写入地址集合。未找到
+// （不存在/跨租户/已软删）返回 (false, nil)。
+func (r *Repository) LockMemberForUpdate(ctx context.Context, id int64) (bool, error) {
+	var row model.MemberUser
+	err := r.db.WithContext(ctx).
+		Clauses(clause.Locking{Strength: "UPDATE"}).
+		Select("id").
+		First(&row, "id = ?", id).Error
+	if err != nil {
+		if notFound(err) == nil {
+			return false, nil
+		}
+		return false, err
+	}
+	return true, nil
 }
 
 // FindMemberByMobile 按手机号查会员（租户内）：T2 C 端注册/登录复用。

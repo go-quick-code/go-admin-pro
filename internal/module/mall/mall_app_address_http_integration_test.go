@@ -9,10 +9,12 @@
 package mall_test
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"net/http"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/go-quick-code/go-admin-pro/internal/testutil"
@@ -216,5 +218,181 @@ func TestIntegrationAppAddressIsDefaultValidation(t *testing.T) {
 	list := appAddressList(t, env, token)
 	if len(list) != 1 || list[0]["receiverName"] != "收件人-valid" || list[0]["isDefault"] != float64(1) {
 		t.Fatalf("非法 isDefault 更新不应落库：%v", list)
+	}
+}
+
+// addrAsyncResult 是并发请求的结果（不依赖 testing.T，安全在 goroutine 内使用）。
+type addrAsyncResult struct {
+	status int
+	api    testutil.APIResponse
+	err    error
+}
+
+// appAddrRequestAsync 并发安全地发起一次地址接口请求。
+func appAddrRequestAsync(env *testutil.IntegrationEnv, method, path, token string, body any) addrAsyncResult {
+	raw, err := json.Marshal(body)
+	if err != nil {
+		return addrAsyncResult{err: err}
+	}
+	req, err := http.NewRequest(method, env.APIPrefixURL(path), bytes.NewReader(raw))
+	if err != nil {
+		return addrAsyncResult{err: err}
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+token)
+	resp, err := env.Server.Client().Do(req)
+	if err != nil {
+		return addrAsyncResult{err: err}
+	}
+	defer resp.Body.Close()
+	var api testutil.APIResponse
+	if err := json.NewDecoder(resp.Body).Decode(&api); err != nil {
+		return addrAsyncResult{err: err}
+	}
+	return addrAsyncResult{status: resp.StatusCode, api: api}
+}
+
+// TestIntegrationAppAddressConcurrentCreateSingleDefault 并发新增首地址：
+// 行锁串行化后每条都成功，但只有最早一条成为默认地址（至多一个默认）。
+func TestIntegrationAppAddressConcurrentCreateSingleDefault(t *testing.T) {
+	env := testutil.NewIntegrationEnv(t)
+	token := appRegisterOK(t, env, "13890001025")
+
+	const n = 6
+	start := make(chan struct{})
+	results := make(chan addrAsyncResult, n)
+	var wg sync.WaitGroup
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			<-start
+			results <- appAddrRequestAsync(env, http.MethodPost, "/mall/app/address", token,
+				appAddrBody(fmt.Sprintf("race%d", i), 0))
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+	close(results)
+	for res := range results {
+		if res.err != nil {
+			t.Fatalf("并发新增地址请求失败：%v", res.err)
+		}
+		if res.status != http.StatusOK || res.api.Code != 0 {
+			t.Fatalf("并发新增地址：HTTP %d code %d msg %q，期望 200/0", res.status, res.api.Code, res.api.Msg)
+		}
+	}
+	list := appAddressList(t, env, token)
+	if len(list) != n {
+		t.Fatalf("并发新增应落库 %d 条，实际 %d 条", n, len(list))
+	}
+	defaults := 0
+	for _, row := range list {
+		if row["isDefault"] == float64(1) {
+			defaults++
+		}
+	}
+	if defaults != 1 {
+		t.Fatalf("并发新增后应恰有 1 条默认地址，实际 %d 条：%v", defaults, list)
+	}
+}
+
+// TestIntegrationAppAddressConcurrentCreateLimit 上限 20 的并发防线：已有
+// 19 条时并发新增 4 条，应恰 1 条成功、3 条 409，总数不超 20。
+func TestIntegrationAppAddressConcurrentCreateLimit(t *testing.T) {
+	env := testutil.NewIntegrationEnv(t)
+	token := appRegisterOK(t, env, "13890001026")
+
+	for i := 1; i <= 19; i++ {
+		appCreateAddress(t, env, token, appAddrBody(fmt.Sprintf("pre%d", i), 0))
+	}
+	const n = 4
+	start := make(chan struct{})
+	results := make(chan addrAsyncResult, n)
+	var wg sync.WaitGroup
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			<-start
+			results <- appAddrRequestAsync(env, http.MethodPost, "/mall/app/address", token,
+				appAddrBody(fmt.Sprintf("over%d", i), 0))
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+	close(results)
+	ok, conflict := 0, 0
+	for res := range results {
+		if res.err != nil {
+			t.Fatalf("并发新增超限请求失败：%v", res.err)
+		}
+		switch {
+		case res.status == http.StatusOK && res.api.Code == 0:
+			ok++
+		case res.status == http.StatusConflict && res.api.Code == 409:
+			conflict++
+		default:
+			t.Fatalf("并发新增超限：HTTP %d code %d msg %q，期望 200 或 409", res.status, res.api.Code, res.api.Msg)
+		}
+	}
+	if ok != 1 || conflict != n-1 {
+		t.Fatalf("上限并发应恰 1 成功 %d 冲突，实际 %d 成功 %d 冲突", n-1, ok, conflict)
+	}
+	if list := appAddressList(t, env, token); len(list) != 20 {
+		t.Fatalf("并发后地址总数应为 20，实际 %d", len(list))
+	}
+}
+
+// TestIntegrationAppAddressConcurrentDeleteAndSetDefault 并发删默认地址与
+// 设另一地址为默认：锁串行化后两种交错结果一致——最终恰 1 条默认且为设默认
+// 的目标地址，不出现双默认或默认丢失。
+func TestIntegrationAppAddressConcurrentDeleteAndSetDefault(t *testing.T) {
+	env := testutil.NewIntegrationEnv(t)
+	token := appRegisterOK(t, env, "13890001027")
+
+	id1 := appCreateAddress(t, env, token, appAddrBody("d1", 0))
+	id2 := appCreateAddress(t, env, token, appAddrBody("d2", 0))
+	id3 := appCreateAddress(t, env, token, appAddrBody("d3", 0))
+	if got := appDefaultID(t, env, token); got != id1 {
+		t.Fatalf("首地址应默认：want %d got %d", id1, got)
+	}
+
+	start := make(chan struct{})
+	results := make(chan addrAsyncResult, 2)
+	go func() {
+		<-start
+		results <- appAddrRequestAsync(env, http.MethodDelete, fmt.Sprintf("/mall/app/address/%d", id1), token, map[string]any{})
+	}()
+	go func() {
+		<-start
+		results <- appAddrRequestAsync(env, http.MethodPut, fmt.Sprintf("/mall/app/address/%d/default", id3), token, map[string]any{})
+	}()
+	close(start)
+	for i := 0; i < 2; i++ {
+		res := <-results
+		if res.err != nil {
+			t.Fatalf("并发删/设默认请求失败：%v", res.err)
+		}
+		if res.status != http.StatusOK || res.api.Code != 0 {
+			t.Fatalf("并发删/设默认：HTTP %d code %d msg %q，期望 200/0", res.status, res.api.Code, res.api.Msg)
+		}
+	}
+
+	list := appAddressList(t, env, token)
+	if len(list) != 2 {
+		t.Fatalf("删 1 条后应剩 2 条地址，实际 %d：%v", len(list), list)
+	}
+	defaults := 0
+	var defaultID int64
+	for _, row := range list {
+		if row["isDefault"] == float64(1) {
+			defaults++
+			defaultID = int64(row["id"].(float64))
+		}
+	}
+	if defaults != 1 || defaultID != id3 {
+		t.Fatalf("并发删默认+设默认后应恰 1 条默认且为 id=%d，实际默认 %d 条 id=%d（id2=%d）：%v",
+			id3, defaults, defaultID, id2, list)
 	}
 }
