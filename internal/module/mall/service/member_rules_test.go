@@ -1,6 +1,7 @@
 package service_test
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 
@@ -202,6 +203,57 @@ func TestValidateLevelStatus(t *testing.T) {
 		}
 		if e, ok := xerr.As(err); !ok || e.Status != 400 {
 			t.Fatalf("等级状态 %d 应为 400 业务错误，实际 %v", status, err)
+		}
+	}
+}
+
+// TestValidateAddressInput 收货地址字段文案：必填/超长告警点名字段名、
+// 实际长度与上限（rune 口径）。
+func TestValidateAddressInput(t *testing.T) {
+	if err := mallservice.ValidateAddressInput("张三", "13800001111", "浙江省", "杭州市", "西湖区", strings.Repeat("址", 255)); err != nil {
+		t.Fatalf("合法地址（含 255 字详址边界）不应报错: %v", err)
+	}
+	cases := []struct {
+		name                                           string
+		receiverName, province, city, district, detail string
+		want                                           string
+	}{
+		{"联系人空", "", "浙江省", "杭州市", "西湖区", "文一西路 1 号", "联系人姓名不能为空（期望 1–64 字）"},
+		{"联系人超长", strings.Repeat("名", 65), "浙江省", "杭州市", "西湖区", "文一西路 1 号", "联系人姓名长度 65 超过上限 64 字"},
+		{"省份空", "张三", "", "杭州市", "西湖区", "文一西路 1 号", "省份不能为空（期望 1–64 字）"},
+		{"城市超长", "张三", "浙江省", strings.Repeat("市", 65), "西湖区", "文一西路 1 号", "城市长度 65 超过上限 64 字"},
+		{"区县超长", "张三", "浙江省", "杭州市", strings.Repeat("区", 65), "文一西路 1 号", "区县长度 65 超过上限 64 字"},
+		{"详址空", "张三", "浙江省", "杭州市", "西湖区", "", "详细地址不能为空（期望 1–255 字）"},
+		{"详址超长", "张三", "浙江省", "杭州市", "西湖区", strings.Repeat("址", 256), "详细地址长度 256 超过上限 255 字"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := mallservice.ValidateAddressInput(tc.receiverName, "13800001111", tc.province, tc.city, tc.district, tc.detail)
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("报错 %v 应含 %q", err, tc.want)
+			}
+			if e, ok := xerr.As(err); !ok || e.Status != 400 {
+				t.Fatalf("地址校验失败应为 400 业务错误，实际 %v", err)
+			}
+		})
+	}
+}
+
+// TestValidateAddressDefault 地址默认位枚举：只收 0/1。
+func TestValidateAddressDefault(t *testing.T) {
+	for _, v := range []int8{0, 1} {
+		if err := mallservice.ValidateAddressDefault(v); err != nil {
+			t.Fatalf("合法 isDefault=%d 不应报错: %v", v, err)
+		}
+	}
+	for _, v := range []int8{-1, 2} {
+		err := mallservice.ValidateAddressDefault(v)
+		want := fmt.Sprintf("isDefault %d 不合法：期望 0 否 / 1 是", v)
+		if err == nil || err.Error() != want {
+			t.Fatalf("isDefault=%d 应报 %q，实际 %v", v, want, err)
+		}
+		if e, ok := xerr.As(err); !ok || e.Status != 400 {
+			t.Fatalf("isDefault=%d 应为 400 业务错误，实际 %v", v, err)
 		}
 	}
 }

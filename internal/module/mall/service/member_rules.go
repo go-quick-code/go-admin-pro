@@ -125,8 +125,8 @@ func ValidateAddressDefault(isDefault int8) error {
 // member_address 列宽口径）：四项省市县+详址非空且不超列宽，联系人/手机号
 // 同宽；手机号复用会员 mobile 规则（同一 C 端身份标识，口径不分叉）。
 func ValidateAddressInput(receiverName, receiverMobile, province, city, district, detail string) error {
-	if len([]rune(receiverName)) == 0 || len([]rune(receiverName)) > 64 {
-		return xerr.BadRequest("联系人姓名必填且不超过 64 字")
+	if err := validateAddressText("联系人姓名", receiverName, 64); err != nil {
+		return err
 	}
 	if err := ValidateMemberMobile(receiverMobile); err != nil {
 		return err
@@ -134,12 +134,22 @@ func ValidateAddressInput(receiverName, receiverMobile, province, city, district
 	for _, v := range []struct{ label, val string }{
 		{"省份", province}, {"城市", city}, {"区县", district},
 	} {
-		if len([]rune(v.val)) == 0 || len([]rune(v.val)) > 64 {
-			return xerr.BadRequest(v.label + "必填且不超过 64 字")
+		if err := validateAddressText(v.label, v.val, 64); err != nil {
+			return err
 		}
 	}
-	if len([]rune(detail)) == 0 || len([]rune(detail)) > 255 {
-		return xerr.BadRequest("详细地址必填且不超过 255 字")
+	return validateAddressText("详细地址", detail, 255)
+}
+
+// validateAddressText 校验地址文本字段：必填且 ≤maxLen 字（rune 口径），
+// 文案点名字段、实际长度与上限。
+func validateAddressText(label, value string, maxLen int) error {
+	n := utf8.RuneCountInString(value)
+	if n == 0 {
+		return xerr.BadRequest(fmt.Sprintf("%s不能为空（期望 1–%d 字）", label, maxLen))
+	}
+	if n > maxLen {
+		return xerr.BadRequest(fmt.Sprintf("%s长度 %d 超过上限 %d 字", label, n, maxLen))
 	}
 	return nil
 }
