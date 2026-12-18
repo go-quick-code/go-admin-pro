@@ -313,7 +313,8 @@ func refundFlowTitle(refund *model.Refund) string {
 //  5. 充值联动（挂充值单时）：扣回钱包 refund_total_price（biz=2，出向 SQL
 //     双保险）+ refund_* 三列回写 + total_recharge 调减（spec §4.7）；
 //  6. 建商户回调任务（type=2，data_id=退款单 ID，merchant_refund_id，notify_url
-//     发起快照，max_notify_times=9，next_notify_time=now；job 消费是 #134）。
+//     发起快照，max_notify_times=9，next_notify_time=now；job 消费是 #134）；
+//     回调地址为空时跳过建任务（无外部回调端点，避免 fail-closed 死任务）。
 //
 // 函数内的余额变动：wallet 渠道回加发生在渠道 Refund 内（先回加后认领）；
 // 充值退款扣回（biz=2）在本函数第 5 步（先校验后认领后扣回，扣回失败整体
@@ -371,18 +372,23 @@ func (s *Service) refundSuccessTx(ctx context.Context, tx *payrepo.Repository, t
 			return false, err
 		}
 	}
-	task := &model.NotifyTask{
-		AppID:            refund.AppID,
-		Type:             model.NotifyTypeRefund,
-		DataID:           refund.ID,
-		MerchantRefundID: refund.MerchantRefundID,
-		Status:           model.NotifyTaskStatusWaiting,
-		NotifyURL:        refund.NotifyURL,
-		NextNotifyTime:   &successTime,
-		NotifyTimes:      0,
-		MaxNotifyTimes:   model.NotifyTaskMaxTimes,
+	if trimString(refund.NotifyURL) != "" {
+		task := &model.NotifyTask{
+			AppID:            refund.AppID,
+			Type:             model.NotifyTypeRefund,
+			DataID:           refund.ID,
+			MerchantRefundID: refund.MerchantRefundID,
+			Status:           model.NotifyTaskStatusWaiting,
+			NotifyURL:        refund.NotifyURL,
+			NextNotifyTime:   &successTime,
+			NotifyTimes:      0,
+			MaxNotifyTimes:   model.NotifyTaskMaxTimes,
+		}
+		if err := tx.InsertNotifyTask(ctx, task); err != nil {
+			return false, err
+		}
 	}
-	return true, tx.InsertNotifyTask(ctx, task)
+	return true, nil
 }
 
 // ProcessChannelRefundSuccess 是渠道退款成功回调的处理入口（真实渠道的

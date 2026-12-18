@@ -279,7 +279,8 @@ func (s *Service) createTransferTx(ctx context.Context, tx *payrepo.Repository, 
 //  2. success_time + 渠道回执（channel_transfer_no/末次响应原文）；
 //  3. 建商户回调任务（type=3，data_id=转账单 ID，merchant_transfer_id，
 //     notify_url 发起快照，max_notify_times=9，next_notify_time=now；job
-//     消费是 #134）。
+//     消费是 #134）；回调地址为空时跳过建任务（无外部回调端点，避免
+//     fail-closed 死任务）。
 //
 // 函数内不做任何余额变动：wallet 入账发生在渠道 Transfer 内（先入账后认领，
 // 认领失败整体回滚），mock/真实渠道资金为渠道侧出账。
@@ -292,18 +293,23 @@ func (s *Service) transferSuccessTx(ctx context.Context, tx *payrepo.Repository,
 	if claimRows == 0 {
 		return false, nil
 	}
-	task := &model.NotifyTask{
-		AppID:              transfer.AppID,
-		Type:               model.NotifyTypeTransfer,
-		DataID:             transfer.ID,
-		MerchantTransferID: transfer.MerchantTransferID,
-		Status:             model.NotifyTaskStatusWaiting,
-		NotifyURL:          transfer.NotifyURL,
-		NextNotifyTime:     &successTime,
-		NotifyTimes:        0,
-		MaxNotifyTimes:     model.NotifyTaskMaxTimes,
+	if trimString(transfer.NotifyURL) != "" {
+		task := &model.NotifyTask{
+			AppID:              transfer.AppID,
+			Type:               model.NotifyTypeTransfer,
+			DataID:             transfer.ID,
+			MerchantTransferID: transfer.MerchantTransferID,
+			Status:             model.NotifyTaskStatusWaiting,
+			NotifyURL:          transfer.NotifyURL,
+			NextNotifyTime:     &successTime,
+			NotifyTimes:        0,
+			MaxNotifyTimes:     model.NotifyTaskMaxTimes,
+		}
+		if err := tx.InsertNotifyTask(ctx, task); err != nil {
+			return false, err
+		}
 	}
-	return true, tx.InsertNotifyTask(ctx, task)
+	return true, nil
 }
 
 // ---------- wallet 渠道转账入账后端（channel.WalletTransferer 实现） ----------

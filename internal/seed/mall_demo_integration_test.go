@@ -228,9 +228,10 @@ func assertMallDemoTradeChain(t *testing.T, db *gorm.DB) {
 		paidPayOrder.MerchantOrderID != paidOrder.No {
 		t.Fatalf("已支付订单 pay 单应成功且同号挂单：%+v", paidPayOrder)
 	}
-	// mock 支付成功建商户回调任务（paymentSuccessTx 同事务）：mall 应用回调
-	// 地址为空（进程内 OrderSuccessHandler 联动，无外部回调端点——seed/mall.go
-	// seedMallPayApp 口径），任务投递无消费方，由 pay 超时关单 job 收口。
+	// mall 应用回调地址为空（进程内 OrderSuccessHandler 联动，无外部回调
+	// 端点——seed/mall.go seedMallPayApp 口径），支付成功按 PR #184 审查修复
+	// 口径跳过建 notify_task（否则空地址任务被 SSRF 守卫 fail-closed 无限
+	// 重试，占满扫描批次）。
 	var notifyTaskCount int64
 	if err := tenant.Skip(db).Model(&paymodel.NotifyTask{}).
 		Where("app_id = ? AND data_id = ? AND type = ?",
@@ -238,8 +239,8 @@ func assertMallDemoTradeChain(t *testing.T, db *gorm.DB) {
 		Count(&notifyTaskCount).Error; err != nil {
 		t.Fatalf("统计 mall 演示支付回调任务: %v", err)
 	}
-	if notifyTaskCount != 1 {
-		t.Fatalf("mall 演示支付应建 1 条回调任务，实际 %d", notifyTaskCount)
+	if notifyTaskCount != 0 {
+		t.Fatalf("mall 演示支付（空回调地址）不应建回调任务，实际 %d", notifyTaskCount)
 	}
 
 	var pendingOrder mallmodel.TradeOrder
