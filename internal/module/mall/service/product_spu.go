@@ -32,21 +32,31 @@ import (
 
 // ---------- 商品 SPU ----------
 
-// PageProductSPUs 分页查询 SPU（分类/品牌/状态/关键词过滤，spec §4）。
-func (s *Service) PageProductSPUs(ctx context.Context, req *dto.SPUPageReq) ([]model.ProductSPU, int64, error) {
+// spuFilter 校验并构造 SPU 列表筛选条件（列表分页与导出共用，status 枚举
+// 非法 400）。
+func spuFilter(req *dto.SPUPageReq) (mallrepo.SPUFilter, error) {
 	if req.Status != nil {
 		if err := ValidateSPUStatus(*req.Status); err != nil {
-			return nil, 0, err
+			return mallrepo.SPUFilter{}, err
 		}
 	}
-	page := web.PageQuery{PageNo: req.PageNo, PageSize: req.PageSize}
-	page.Normalize()
-	return s.repo.ListSPUs(ctx, mallrepo.SPUFilter{
+	return mallrepo.SPUFilter{
 		Name:       trimString(req.Name),
 		CategoryID: req.CategoryID,
 		BrandID:    req.BrandID,
 		Status:     req.Status,
-	}, page)
+	}, nil
+}
+
+// PageProductSPUs 分页查询 SPU（分类/品牌/状态/关键词过滤，spec §4）。
+func (s *Service) PageProductSPUs(ctx context.Context, req *dto.SPUPageReq) ([]model.ProductSPU, int64, error) {
+	filter, err := spuFilter(req)
+	if err != nil {
+		return nil, 0, err
+	}
+	page := web.PageQuery{PageNo: req.PageNo, PageSize: req.PageSize}
+	page.Normalize()
+	return s.repo.ListSPUs(ctx, filter, page)
 }
 
 // GetProductSPU SPU 详情（含 SKU 列表：first DESC, id ASC——主 SKU 恒首位）。
@@ -68,11 +78,11 @@ func (s *Service) GetProductSPU(ctx context.Context, id int64) (*model.ProductSP
 // 名称唯一（撞键 409）、SKU 结构（纯函数）与规格引用（属性值存在且归属，
 // 400）；SPU+SKU 同事务落库，事务内自动回填 SPU ID。
 func (s *Service) CreateProductSPU(ctx context.Context, req *dto.SPUSaveReq) (*model.ProductSPU, error) {
-	normalized, err := s.normalizeSPUReq(ctx, req, 0)
+	normalized, err := s.normalizeSPUReq(ctx, req)
 	if err != nil {
 		return nil, err
 	}
-	skus, err := s.buildSKUs(ctx, req.SpecType, req.Skus, 0)
+	skus, err := s.buildSKUs(ctx, req.SpecType, req.Skus)
 	if err != nil {
 		return nil, err
 	}
@@ -115,11 +125,11 @@ func (s *Service) UpdateProductSPU(ctx context.Context, req *dto.SPUUpdateReq) e
 	if err != nil {
 		return err
 	}
-	normalized, err := s.normalizeSPUReq(ctx, &req.SPUSaveReq, row.ID)
+	normalized, err := s.normalizeSPUReq(ctx, &req.SPUSaveReq)
 	if err != nil {
 		return err
 	}
-	skus, err := s.buildSKUs(ctx, req.SpecType, req.Skus, 0)
+	skus, err := s.buildSKUs(ctx, req.SpecType, req.Skus)
 	if err != nil {
 		return err
 	}
@@ -223,8 +233,7 @@ type spuNormalized struct {
 // 上下架状态与规格类型枚举、市场价格非负（Money）、轮播图 JSON 化（空集
 // 落 []）；分类必须存在且为叶子分类、品牌非 0 必须存在（引用校验带 IO，
 // 故在 service 层而非纯函数）。
-func (s *Service) normalizeSPUReq(ctx context.Context, req *dto.SPUSaveReq, selfID int64) (*spuNormalized, error) {
-	_ = selfID // 预留：名称唯一由 DB 唯一键兜底（撞键 409），无自指语义要排除
+func (s *Service) normalizeSPUReq(ctx context.Context, req *dto.SPUSaveReq) (*spuNormalized, error) {
 	name := trimString(req.Name)
 	if err := ValidateSPUName(name); err != nil {
 		return nil, err
@@ -306,24 +315,18 @@ type skuPropertySnapshot struct {
 //  2. 逐规格项校验引用：属性值必须存在（400，跨租户/软删不可见）、必须归属
 //     所声明的属性（400）、属性名存在（400）——名称快照反查带缓存；
 //  3. SKU 售价必须 > 0、划线价非负、库存非负（纯函数）；主 SKU 缺省取
-//     首条（前端不选也能落库）。
-//
-// spuID 传 0 表示创建场景（SPU ID 落库后由调用方回填）。
-func (s *Service) buildSKUs(ctx context.Context, specType int8, reqs []dto.SPUSkuReq, spuID int64) ([]model.ProductSKU, error) {
+//     首条（前端不选也能落库）。SPU ID 由调用方在 SPU 主行落库后回填。
+func (s *Service) buildSKUs(ctx context.Context, specType int8, reqs []dto.SPUSkuReq) ([]model.ProductSKU, error) {
 	inputs := make([]SkuRuleInput, 0, len(reqs))
 	for _, req := range reqs {
 		refs := make([]PropertyValueRef, 0, len(req.Properties))
 		for _, p := range req.Properties {
 			refs = append(refs, PropertyValueRef{PropertyID: p.PropertyID, ValueID: p.ValueID})
 		}
-		marketPrice := money.FromCents(0)
-		if req.MarketPrice != nil {
-			marketPrice = *req.MarketPrice
-		}
 		inputs = append(inputs, SkuRuleInput{
 			Properties:  refs,
 			Price:       req.Price,
-			MarketPrice: marketPrice,
+			MarketPrice: skuMarketPrice(req.MarketPrice),
 			Stock:       req.Stock,
 			First:       req.First,
 		})
@@ -362,10 +365,7 @@ func (s *Service) buildSKUs(ctx context.Context, specType int8, reqs []dto.SPUSk
 		if err != nil {
 			return nil, fmt.Errorf("序列化 SKU 规格快照: %w", err)
 		}
-		marketPrice := money.FromCents(0)
-		if req.MarketPrice != nil {
-			marketPrice = *req.MarketPrice
-		}
+		marketPrice := skuMarketPrice(req.MarketPrice)
 		if err := ValidatePositiveMoney("SKU 售价", req.Price); err != nil {
 			return nil, err
 		}
@@ -387,7 +387,6 @@ func (s *Service) buildSKUs(ctx context.Context, specType int8, reqs []dto.SPUSk
 			first = 1
 		}
 		skus = append(skus, model.ProductSKU{
-			SPUID:       spuID,
 			Properties:  json.RawMessage(properties),
 			Price:       req.Price,
 			MarketPrice: marketPrice,
@@ -397,6 +396,14 @@ func (s *Service) buildSKUs(ctx context.Context, specType int8, reqs []dto.SPUSk
 		})
 	}
 	return skus, nil
+}
+
+// skuMarketPrice 取 SKU 划线价，未填（nil）默认 0.00。
+func skuMarketPrice(m *money.Money) money.Money {
+	if m == nil {
+		return money.FromCents(0)
+	}
+	return *m
 }
 
 // lookupPropertyValue 校验并缓存规格引用的属性值与属性名：属性值必须存在

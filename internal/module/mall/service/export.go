@@ -63,17 +63,11 @@ func named(names map[int8]string, status int8) string {
 // mall:member:export）：等级列由服务端批量解析等级名（未分配「-」、已删
 // 回落「等级 #ID」，与会员管理页 levelName 同口径）。
 func (s *Service) ExportMembers(ctx context.Context, req *dto.MemberPageReq) ([]byte, error) {
-	if req.Status != nil {
-		if err := ValidateMemberStatus(*req.Status); err != nil {
-			return nil, err
-		}
+	filter, err := memberFilter(req)
+	if err != nil {
+		return nil, err
 	}
-	list, err := s.repo.ListAllMembers(ctx, mallrepo.MemberFilter{
-		Mobile:   trimString(req.Mobile),
-		Nickname: trimString(req.Nickname),
-		LevelID:  req.LevelID,
-		Status:   req.Status,
-	})
+	list, err := s.repo.ListAllMembers(ctx, filter)
 	if err != nil {
 		return nil, err
 	}
@@ -135,17 +129,11 @@ func memberLevelName(levelID int64, names map[int64]string) string {
 // mall:spu:export）：分类/品牌名由服务端批量解析（SPU 只存 ID 引用，与 SPU
 // 管理页 categoryName/brandName 展示列同口径；品牌未关联输出空）。
 func (s *Service) ExportSPUs(ctx context.Context, req *dto.SPUPageReq) ([]byte, error) {
-	if req.Status != nil {
-		if err := ValidateSPUStatus(*req.Status); err != nil {
-			return nil, err
-		}
+	filter, err := spuFilter(req)
+	if err != nil {
+		return nil, err
 	}
-	list, err := s.repo.ListAllSPUs(ctx, mallrepo.SPUFilter{
-		Name:       trimString(req.Name),
-		CategoryID: req.CategoryID,
-		BrandID:    req.BrandID,
-		Status:     req.Status,
-	})
+	list, err := s.repo.ListAllSPUs(ctx, filter)
 	if err != nil {
 		return nil, err
 	}

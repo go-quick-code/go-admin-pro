@@ -9,9 +9,10 @@ import "time"
 // remark/tenantId 等管理面字段。
 
 // AppRegisterReq C 端注册（POST /mall/app/auth/register，公开端点）：
-// mobile/password/nickname。密码 6–32 位（binding 先拦格式，规则见 service
-// ValidateMemberAppPassword）；nickname 选填缺省取手机号；等级/状态/积分
-// 由服务端定（默认等级 level=1 查询、status 启用、point_balance 0）。
+// mobile/password/nickname。密码 6–32 位（rune 口径）且不超过 72 字节
+// （binding 先拦格式，规则见 service ValidateMemberAppPassword）；nickname
+// 选填缺省取手机号；等级/状态/积分由服务端定（默认等级 level=1 查询、
+// status 启用、point_balance 0）。
 type AppRegisterReq struct {
 	Mobile   string `json:"mobile" binding:"required,max=20"`
 	Password string `json:"password" binding:"required,min=6,max=32"`
@@ -51,7 +52,8 @@ type AppAuthResp struct {
 }
 
 // AppAddressSaveReq 是 C 端收货地址新增/更新请求（PUT /mall/app/address/:id
-// 与 POST /mall/app/address 共用；isDefault 仅新增与更新置 1 生效）。
+// 与 POST /mall/app/address 共用；isDefault 枚举 0 否 / 1 是，仅新增与更新
+// 置 1 生效）。
 type AppAddressSaveReq struct {
 	ReceiverName   string `json:"receiverName" binding:"required"`
 	ReceiverMobile string `json:"receiverMobile" binding:"required"`

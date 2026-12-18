@@ -195,7 +195,8 @@ func (s *Service) memberProfile(ctx context.Context, row *model.MemberUser) (*dt
 }
 
 // appPasswordMinLen/appPasswordMaxLen 是 C 端注册密码的长度界（6–32，
-// issue #178 任务口径）：与管理端 ValidateMemberPassword（6–64）分立的
+// rune 口径；另受 bcrypt 72 字节上限约束，25 个汉字即 75 字节，见
+// validatePasswordByteLimit）：与管理端 ValidateMemberPassword（6–64）分立的
 // 原因——管理端建号可设 64 位密码（T1 已收敛的单测口径不动），C 端自助
 // 注册是新入口，按更紧的自助密码界收敛；登录是 bcrypt 比对不做长度校验，
 // 管理端设置的更长密码不受影响。

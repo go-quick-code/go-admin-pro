@@ -20,7 +20,8 @@ type MemberPageReq struct {
 
 // MemberSaveReq 创建会员（POST /mall/member）：mobile 租户内唯一（撞唯一键
 // 409，issue #174）。password 选填：空 = 不设密码（C 端注册入口随 T2 落地
-// 后自设）；填了须 6–64 位，服务端 bcrypt 散列后落 password_hash。
+// 后自设）；填了须 6–64 位（rune 口径）且不超过 72 字节，服务端 bcrypt 散列
+// 后落 password_hash。
 // point_balance/等级归属的服务端字段：level_id 可指派，point 余额不收
 // （唯一入账入口维护，T2）。
 type MemberSaveReq struct {

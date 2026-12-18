@@ -22,21 +22,31 @@ import (
 // C 端注册/登录（mobile 唯一冲突 409 同语义复用 FindMemberByMobile）随 T2；
 // point_balance 只经 T2 唯一入账入口变动，本文件不提供任何直改路径。
 
-// ListMembers 分页查询会员。
-func (s *Service) ListMembers(ctx context.Context, req *dto.MemberPageReq) ([]model.MemberUser, int64, error) {
+// memberFilter 校验并构造会员列表筛选条件（列表分页与导出共用，status 枚举
+// 非法 400）。
+func memberFilter(req *dto.MemberPageReq) (mallrepo.MemberFilter, error) {
 	if req.Status != nil {
 		if err := ValidateMemberStatus(*req.Status); err != nil {
-			return nil, 0, err
+			return mallrepo.MemberFilter{}, err
 		}
 	}
-	page := web.PageQuery{PageNo: req.PageNo, PageSize: req.PageSize}
-	page.Normalize()
-	return s.repo.ListMembers(ctx, mallrepo.MemberFilter{
+	return mallrepo.MemberFilter{
 		Mobile:   trimString(req.Mobile),
 		Nickname: trimString(req.Nickname),
 		LevelID:  req.LevelID,
 		Status:   req.Status,
-	}, page)
+	}, nil
+}
+
+// ListMembers 分页查询会员。
+func (s *Service) ListMembers(ctx context.Context, req *dto.MemberPageReq) ([]model.MemberUser, int64, error) {
+	filter, err := memberFilter(req)
+	if err != nil {
+		return nil, 0, err
+	}
+	page := web.PageQuery{PageNo: req.PageNo, PageSize: req.PageSize}
+	page.Normalize()
+	return s.repo.ListMembers(ctx, filter, page)
 }
 
 // GetMember 会员详情（含收货地址清单，spec §4「地址列表（按会员）」）。
@@ -142,7 +152,8 @@ func (s *Service) findMember(ctx context.Context, id int64) (*model.MemberUser, 
 }
 
 // validateMemberReq 校验会员公共字段并归一化：mobile 格式 + 密码规则 +
-// 等级存在性（level_id 非零时必须是本租户在册等级——跨租户/不存在 404）。
+// 状态枚举（填了须 0/1）+ 等级存在性（level_id <0 400；>0 必须是本租户在册
+// 等级——跨租户/不存在 404）。
 // 返回 mobile/nickname 归一化值与散列后的密码哈希（空串 = 未设/不改）。
 func (s *Service) validateMemberReq(ctx context.Context, req *dto.MemberSaveReq) (map[string]any, string, error) {
 	mobile := trimString(req.Mobile)
