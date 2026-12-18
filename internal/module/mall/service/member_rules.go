@@ -61,6 +61,14 @@ func ValidateMemberStatus(status int8) error {
 	return nil
 }
 
+// ValidateLevelStatus 校验等级状态枚举：0 启用 / 1 停用。
+func ValidateLevelStatus(status int8) error {
+	if status != mallmodel.StatusEnable && status != mallmodel.StatusDisable {
+		return xerr.BadRequest(fmt.Sprintf("等级状态 %d 不合法：期望 0 启用 / 1 停用", status))
+	}
+	return nil
+}
+
 // ValidateLevelName 校验等级名称：必填、≤64 字（DB varchar(64) 按 utf8mb4
 // 字符计——长度用 rune 数口径，中文名不会被字节长度误伤）。
 func ValidateLevelName(name string) error {

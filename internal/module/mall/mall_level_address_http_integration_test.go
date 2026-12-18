@@ -186,3 +186,43 @@ func TestIntegrationAddressListByUser(t *testing.T) {
 		t.Fatalf("未知会员查地址：HTTP %d code %d，期望 404", status, api.Code)
 	}
 }
+
+// TestIntegrationLevelStatusValidation 等级创建/更新 status 枚举：非法值
+// 400 且不落库、不改动既有行。
+func TestIntegrationLevelStatusValidation(t *testing.T) {
+	env := testutil.NewIntegrationEnv(t)
+	token := env.Login(t, "admin", "123456")
+
+	for i, tc := range []struct {
+		name string
+		body map[string]any
+	}{
+		{"IllegalStatusA", map[string]any{"name": "IllegalStatusA", "level": 9001, "status": 2}},
+		{"IllegalStatusB", map[string]any{"name": "IllegalStatusB", "level": 9002, "status": -1}},
+	} {
+		status, api := env.Request(t, http.MethodPost, "/mall/level", token, tc.body)
+		if status != http.StatusBadRequest || api.Code != 400 {
+			t.Fatalf("非法创建样本 %d（%s）：HTTP %d code %d msg %q，期望 400", i, tc.name, status, api.Code, api.Msg)
+		}
+		status, api = env.Request(t, http.MethodGet, "/mall/level/page?name="+tc.name+"&pageNo=1&pageSize=10", token, nil)
+		mustOK(t, "非法创建后分页检查", status, api)
+		if list := mallPageList(t, api); len(list) != 0 {
+			t.Fatalf("非法创建等级不应落库，%s 却查到 %v", tc.name, list)
+		}
+	}
+
+	levelID := mallCreateLevel(t, env, token, "StatusCheckLevel", 9003)
+	for _, st := range []int{2, -1} {
+		status, api := env.Request(t, http.MethodPut, "/mall/level", token, map[string]any{
+			"id": levelID, "name": "StatusCheckLevel", "level": 9003, "status": st,
+		})
+		if status != http.StatusBadRequest || api.Code != 400 {
+			t.Fatalf("非法更新 status=%d：HTTP %d code %d msg %q，期望 400", st, status, api.Code, api.Msg)
+		}
+	}
+	status, api := env.Request(t, http.MethodGet, "/mall/level/"+itoa(levelID), token, nil)
+	mustOK(t, "非法更新后等级详情", status, api)
+	if got := parseJSON(t, string(api.Data))["status"]; got != float64(0) {
+		t.Fatalf("非法更新后等级状态应保持启用（0），实际 %v", got)
+	}
+}

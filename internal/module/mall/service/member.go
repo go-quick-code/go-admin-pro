@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"fmt"
 	"strings"
 
 	"golang.org/x/crypto/bcrypt"
@@ -155,6 +156,14 @@ func (s *Service) validateMemberReq(ctx context.Context, req *dto.MemberSaveReq)
 	if nickname == "" {
 		// 昵称选填，缺省取手机号（C 端注册同款默认，芋道惯例）。
 		nickname = mobile
+	}
+	if req.Status != nil {
+		if err := ValidateMemberStatus(*req.Status); err != nil {
+			return nil, "", err
+		}
+	}
+	if req.LevelID < 0 {
+		return nil, "", xerr.BadRequest(fmt.Sprintf("会员等级 ID %d 不合法：应为 ≥0 的整数（0 表示未分配）", req.LevelID))
 	}
 	if req.LevelID > 0 {
 		level, err := s.repo.FindLevelByID(ctx, req.LevelID)

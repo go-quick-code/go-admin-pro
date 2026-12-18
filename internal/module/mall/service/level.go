@@ -144,5 +144,10 @@ func validateLevelReq(req *dto.LevelSaveReq) (name string, levelValue, experienc
 	if err = ValidateLevelExperience(req.Experience); err != nil {
 		return "", 0, 0, err
 	}
+	if req.Status != nil {
+		if err = ValidateLevelStatus(*req.Status); err != nil {
+			return "", 0, 0, err
+		}
+	}
 	return name, req.Level, req.Experience, nil
 }

@@ -181,3 +181,21 @@ func TestValidateLevelExperience(t *testing.T) {
 		t.Fatalf("经验阈值 -1 应报「经验阈值」，实际 %v", err)
 	}
 }
+
+// TestValidateLevelStatus 等级状态枚举：0 启用 / 1 停用。
+func TestValidateLevelStatus(t *testing.T) {
+	for _, status := range []int8{0, 1} {
+		if err := mallservice.ValidateLevelStatus(status); err != nil {
+			t.Fatalf("合法等级状态 %d 不应报错: %v", status, err)
+		}
+	}
+	for _, status := range []int8{-1, 2} {
+		err := mallservice.ValidateLevelStatus(status)
+		if err == nil || !strings.Contains(err.Error(), "等级状态") || !strings.Contains(err.Error(), "期望 0 启用 / 1 停用") {
+			t.Fatalf("等级状态 %d 应报不合法并点名期望值，实际 %v", status, err)
+		}
+		if e, ok := xerr.As(err); !ok || e.Status != 400 {
+			t.Fatalf("等级状态 %d 应为 400 业务错误，实际 %v", status, err)
+		}
+	}
+}
