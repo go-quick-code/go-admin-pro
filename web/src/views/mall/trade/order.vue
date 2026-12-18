@@ -22,6 +22,13 @@
           style="width: 260px"
           @change="tableRef?.reload?.()"
         />
+        <!-- 导出（mall:trade:export）：复用列表筛选与时间区间，空值/分页由 ExcelActions 剔除。 -->
+        <ExcelActions
+          title="交易订单"
+          export-perm="mall:trade:export"
+          :export-action="exportTradeOrders"
+          :export-params="exportParams"
+        />
       </template>
       <template #cell-status="{ row }">
         <el-tag :type="statusTagType(row.status, statusTagMap)" size="small">
@@ -125,6 +132,7 @@
 import { computed, ref } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import ProTable from '@/components/ProTable.vue'
+import ExcelActions from '@/components/ExcelActions.vue'
 import { useUserStore } from '@/stores/user'
 import { formatTime, statusTagType } from '@/utils/format'
 import {
@@ -133,6 +141,7 @@ import {
   updateTradeOrderRemark,
   cancelTradeOrder,
   completeTradeOrder,
+  exportTradeOrders,
 } from '@/api/mall'
 
 // 交易订单页（issue #180，spec §4/§5）：ProTable 分页（状态/编号/会员/
@@ -202,6 +211,11 @@ function withTimeRange(params: any) {
   }
 }
 const pageApi = { page: (params: any) => pageTradeOrders(withTimeRange(params)) }
+
+// 导出参数：复用列表筛选 + 时间区间（分页参数与空值由 ExcelActions 剔除）。
+function exportParams() {
+  return withTimeRange(tableRef.value?.query || {})
+}
 
 // ---------- 详情抽屉 ----------
 

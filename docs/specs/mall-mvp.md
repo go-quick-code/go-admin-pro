@@ -20,7 +20,7 @@
 8. 作为会员，我想要把 SKU 加入购物车（重复加购合并数量）、改数量、切换选中、删除，这样我能凑单。
 9. 作为会员，我想要在结算页看到选中项、默认地址与金额试算，这样下单前金额透明。
 10. 作为会员，我想要创建订单（下单即锁库存，库存不足 409），这样不会付款后没货。
-11. 作为会员，我想要对待支付订单发起支付（收银台接 mock/wallet 渠道），这样订单能完成交易。
+11. 作为会员，我想要对待支付订单发起支付（收银台接 mock 渠道；wallet 绑定因 C1 止血预留不落行），这样订单能完成交易。
 12. 作为会员，我想要支付成功后看到订单已支付且积分自动入账，这样交易与权益闭环。
 13. 作为会员，我想要取消待支付订单（库存回补），这样误下单可撤。
 14. 作为会员，我想要查看我的订单列表/详情（含成交快照）与积分流水，这样消费可追溯。
@@ -46,10 +46,10 @@
 - 表：member_user/level/address/point_config/point_record + product_category/brand/property/property_value/spu/sku + trade_cart/order/order_item + mall_sequence（T6 补），全租户级，全部登记 TenantTables；EXPECTED_TABLES 116→131（T6 实建口径修正，原按预估写 130）；迁移 00040 起。
 - 编号 `sequence.Next`（SO 前缀）；金额 Money；积分 int；订单状态机数值对齐芋道（0 待支付/10 已支付/20 已完成/30 已取消/40 已关闭）。
 - 下单即扣库存（行锁条件 UPDATE，不足 409），取消/关单回补；积分按支付实付入账（point_per_yuan）。
-- C 端 `/mall/app/*` 挂公开组 + 会员令牌 handler 自校验（HMAC，`config.mall.jwt_secret` 缺失拒启动）+ 限速；不动 router 三组结构与 Backbone。
+- C 端 `/mall/app/*` 挂公开组 + 会员令牌 handler 自校验（HMAC，`config.mall.jwt_secret` 缺失拒启动）+ 限速；不动 router 三组结构与 Backbone；公开端点固定默认租户（`tenant.DefaultID`，非默认租户不支持 C 端注册/登录，已接受边界）。
 - 管理端 `/mall/member|product|trade` 挂受保护组，权限码 `mall:*:*`（ADR 0023 收敛检查覆盖）；注册器 append 进 registrars 列表 + prefixes 列表（ADR 0024）。
 - 超时关单 job：JobSpecs + bindings + `RunOrderTimeoutClose` 三处声明（系统级，照 payOrderTimeoutClose）；mall 自建 `SetBusinessClock` atomic.Value 时钟缝（照 pay 先例，注释对齐）。
-- 菜单 9xx 段（900 会员中心/910 商品/920 交易订单）；pay 应用种子 `app_key=mall` 绑 mock+wallet。
+- 菜单 9xx 段（900 会员中心/910 商品/920 交易订单）；pay 应用种子 `app_key=mall` 只绑 mock（C1 止血：wallet 绑定行 5013 预留不落行，根因 follow-up 见 `docs/mall-mvp-spec.md` §7 裁决 9）。
 - 前端 `api/mall.ts` + `views/mall/{member,product,trade}` 七页。
 
 ## Testing Decisions
@@ -66,4 +66,5 @@ promotion 营销域全量（优惠券/满减/秒杀/拼团/砍价/积分商城/�
 ## Further Notes
 
 - **AFK 默认裁决待复核**（docs/mall-mvp-spec.md §7）：三域裁剪、C 端令牌形状、下单扣库存、积分口径、9xx 菜单段、131 表（T6 实建口径修正）——晨间复核如有推翻按新口径返工。
+- **C 端固定默认租户（已接受边界）**：mall C 端 `/mall/app/*` 公开端点当前固定使用默认租户（`tenant.DefaultID`），非默认租户不支持 C 端注册/登录；完整多租户 C 端身份解析留后续（docs/mall-mvp-spec.md §7 裁决 10）。
 - 芋道 mall 共 70+ 表，本 MVP 15 表（14 业务表 + mall_sequence）是能力子集；对标缺口以「明确不做」清单显式化，后续票按需补。

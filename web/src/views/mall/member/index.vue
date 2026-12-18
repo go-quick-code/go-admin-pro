@@ -13,6 +13,13 @@
     >
       <template #toolbar>
         <el-button v-if="canPointQuery" @click="openPointConfig">积分规则</el-button>
+        <!-- 导出（mall:member:export）：复用列表筛选，空值/分页由 ExcelActions 剔除。 -->
+        <ExcelActions
+          title="会员"
+          export-perm="mall:member:export"
+          :export-action="exportMembers"
+          :export-params="exportParams"
+        />
       </template>
       <template #cell-status="{ row }">
         <el-tag :type="row.status === 0 ? 'success' : 'info'" size="small">
@@ -199,6 +206,7 @@
 import { computed, onMounted, ref } from 'vue'
 import { ElMessage } from 'element-plus'
 import ProTable from '@/components/ProTable.vue'
+import ExcelActions from '@/components/ExcelActions.vue'
 import { useUserStore } from '@/stores/user'
 import { formatTime, statusOptions } from '@/utils/format'
 import {
@@ -212,6 +220,7 @@ import {
   pagePointRecords,
   getPointConfig,
   updatePointConfig,
+  exportMembers,
 } from '@/api/mall'
 
 // 会员管理页（issue #174/#175，spec §4/§6）：ProTable 列表 + 详情抽屉（基本
@@ -245,6 +254,12 @@ const searchItems = [
   { prop: 'nickname', label: '昵称' },
   { prop: 'status', label: '状态', type: 'select', options: statusOptions },
 ]
+
+// 导出参数：取当前列表筛选（分页参数与空值由 ExcelActions 剔除）。
+function exportParams() {
+  const q = tableRef.value?.query || {}
+  return { mobile: q.mobile, nickname: q.nickname, levelId: q.levelId, status: q.status }
+}
 
 const formItems = [
   { prop: 'mobile', label: '手机号', required: true, placeholder: '租户内唯一，11 位大陆手机号' },

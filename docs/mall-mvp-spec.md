@@ -86,6 +86,8 @@
 
 C 端（公开组 `/mall/app/*`，Bearer 会员令牌，限速）：
 
+**已接受边界（PR #184 审查留痕）**：C 端公开端点当前固定使用默认租户（`tenant.DefaultID`）——注册/登录/商品浏览/购物车/地址/订单全部落在默认租户，非默认租户不支持 C 端注册/登录（管理端仍可维护其会员；任意租户已签发令牌仍可自校验），完整多租户 C 端身份解析留后续（§7 裁决 10）。
+
 - 注册（mobile+password+nickname）/登录（mobile+password → 令牌）/我的信息。
 - 商品：上架 SPU 分页（分类/品牌过滤）、SPU 详情（含 SKU 列表）。
 - 购物车：加购/数量修改/选中切换/删除/我的购物车。
@@ -109,7 +111,7 @@ C 端（公开组 `/mall/app/*`，Bearer 会员令牌，限速）：
 ## 7. 默认裁决（AFK，晨间复核）
 
 1. **MVP = member+product+trade 三域**，promotion 整体顺延（芋道 mall 70+ 表，一次通宵只能保三域质量）。
-2. **C 端身份 = 模块内 HMAC 令牌自校验**（公开组 + handler 内校验），不动 router 组结构；完整 member 认证中间件/多端点体系留后续。
+2. **C 端身份 = 模块内 HMAC 令牌自校验**（公开组 + handler 内校验），不动 router 组结构；完整 member 认证中间件/多端点体系留后续（固定默认租户边界见裁决 10）。
 3. **下单扣库存**（非支付扣），避免收款后库存死结；超卖防线 = 行锁条件 UPDATE。
 4. **支付联动 = pay `SetOrderSuccessHandler` 第二消费方**，同事务置已支付 + 积分入账；pay 侧零改动。
    **修订（PR #184 审查留痕）**：取消待支付订单**不作废**在途 pay 单——C 端/管理端取消与超时关单均只动 mall 订单，pay 单保持待支付。收口双保险：① 取消后到达的支付成功回调被 `HandlePaySuccess` 状态守卫拒绝（订单非待支付即返回 error，整笔支付认领事务回滚，wallet 渠道扣款随事务返还）；② 残留的待支付 pay 单由 pay 自身超时关单 job 按过期时间关闭。窗口内资金一致性分析见 `internal/module/mall/service/trade_pay.go` 文件头「取消联动口径」与 HandlePaySuccess 守卫注释。这是 pay 导出面无 Close/Void 入口、「pay 侧零改动」约束下的唯一选择（票 #181 验收项「取消作废在途单」按本修订口径执行，对应集成测试 `TestIntegrationTradePayIdempotentAndCancelGuard` 断言守卫回滚而非作废）。
@@ -118,3 +120,4 @@ C 端（公开组 `/mall/app/*`，Bearer 会员令牌，限速）：
 7. **菜单 9xx 段**（900/910/920），迁移号 00040 起，EXPECTED_TABLES 116→131（T6 实建口径修正，补 mall_sequence）。
 8. **postage/discount 字段预留恒 0**；省市区存文本不联动 system_area。
 9. **委托主体身份域（run-11 审计 C1 根因）follow-up**：mall C 端委托主体只携带数值 UserID（`member_user.id`，见 `trade_pay.go delegateMemberCtx`），而 pay 钱包归属与本人订单校验只在 (tenant_id, user_id, user_type=admin) 单一命名空间解析——member_user.id 与 system_user.id 是两套自增序列却共用数值空间（全新库 admin=1 与首个注册会员=1 确定性碰撞），mall 应用绑定 wallet 渠道即成「会员花掉同号系统用户钱包余额」的跨主体扣款通路（探针 A 实证）。**根因修复**需 pay 侧 user_type 三元组改造（`WalletUserTypeMember=1` 模型层已预留：委托主体显式携带身份域，PayByWallet/CreateOrder/GetCashierOrder/SubmitOrder 按三元组定位），follow-up 晨审立项；**MVP 止血**以种子收口——mall 应用只绑 mock（`seed/mall.go seedMallPayApp`，wallet 绑定行 5013 预留不落行），wallet 渠道对 mall 订单发起即 409「应用未绑定该渠道」。配套：`HandlePaySuccess` 补「应用 + 金额」绑定（审计 C2，定位键升级为 app_key=mall + SO 号 + 金额三元一致）。
+10. **C 端固定默认租户（已接受边界，PR #184 审查留痕）**：mall C 端 `/mall/app/*` 公开端点当前固定使用默认租户（`tenant.DefaultID`，`service/member_app.go` 的 AppRegister/AppLogin 显式落默认租户）——非默认租户不支持 C 端注册/登录（管理端仍可维护其会员；任意租户已签发会员令牌仍可自校验）。完整多租户 C 端身份解析（域名/站点路由租户或请求携带租户参数）留后续票；本次审查不改变代码行为。

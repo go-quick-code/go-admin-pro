@@ -1,21 +1,40 @@
-// Package service 是 mall 模块的业务层（issue #174 骨架 + issue #175 积分域）。
+// Package service 是 mall 模块的业务层（issue #174-#182，docs/mall-mvp-spec.md
+// §1/§2/§3/§4/§7）。
 //
-// 规则来源：docs/mall-mvp-spec.md §1/§2/§3.1/§4/§7；tracker issue #174/#175。
+// 规则来源：docs/mall-mvp-spec.md §1–§4/§6/§7；tracker issue #174（骨架+会员）/
+// #175（积分）/#176（商品基础主数据：分类/品牌/属性）/#177（SPU/SKU）/
+// #178（C 端身份与商品浏览）/ #179（购物车/下单/编号）/ #180（交易管理端）/
+// #181（支付联动）/ #182（超时关单 job）；管理列表 Excel 导出为 PR #184 审查补票。
+//
+// 域覆盖：
 //   - 会员（member_user）：管理端 CRUD + 停启用；mobile 租户内唯一（撞键
 //     409）；密码 bcrypt 散列（照 system_user），明文不落库不回传；会员无
 //     删除端点（停启用覆盖生命周期，业务数据——积分流水/订单——随会员
-//     存续）。
-//   - 积分（member_point_config/record，#175）：member_user.point_balance
-//     只经唯一入账入口（point.go ApplyPointChange，照 pay wallet 先例）变动，
-//     任何其它路径不得直改；配置租户级单行惰性 upsert；biz_type 常量三类
-//     先定义，order_pay/order_cancel 调用方随 T4/T3/T9 接线。
+//     存续）。C 端注册/登录/我的信息在当前公开端点固定落默认租户
+//     （tenant.DefaultID，已接受边界，spec §7 裁决 10）。
 //   - 等级（member_level）：CRUD，name/level 双租户内唯一（撞键 409）；
 //     删除守卫「被会员引用禁删」（409）。等级纯手工维护（MVP 无经验值体系）。
-//   - 地址（member_address）：按会员查（只读），写入随 C 端自助（T5）。
+//   - 地址（member_address）：管理端按会员只读查询；C 端自助 CRUD/默认地址
+//     维护见 member_app.go。
+//   - 积分（member_point_config/record，#175）：member_user.point_balance
+//     只经唯一入账入口（point.go ApplyPointChange，照 pay wallet 先例）变动，
+//     任何其它路径不得直改；配置租户级单行惰性 upsert；流水 append-only。
+//   - 商品主数据（product_category/brand/property/property_value，#176）：
+//     分类两级树（叶子才可挂 SPU）、品牌/属性值唯一、删除守卫；C 端只可见
+//     上架 SPU（product_app.go）。
+//   - SPU/SKU（product_spu/product_sku，#177）：单/多规格、SKU 集合全量替换、
+//     规格名快照服务端写定、上下架是购买边界、有订单引用不可删。
+//   - 交易（trade_cart/trade_order/trade_order_item，#179/#180）：购物车合并
+//     数量、下单即扣库存（行锁条件 UPDATE）+ 成交快照 + SO 编号、取消/关单
+//     回补、超时关单 job（#182）；订单状态机纯函数校验。
+//   - 支付联动（#181）：mall 单向依赖 pay service，C 端支付经 mall 端点内部
+//     转 pay；支付成功经 OrderSuccessHandler 同事务置单已支付并积分入账。
+//   - 导出（export.go）：会员/SPU/交易订单三管理列表 Excel，复用列表筛选与
+//     租户隔离口径。
 //
 // 分层形状对照 pay：dto 收请求、repository 收查询、service 收规则与事务、
-// api 收 HTTP；字段级校验纯函数见 member_rules.go / point_rules.go
-// （外部测试包测试）。
+// api 收 HTTP；字段级校验纯函数见 member_rules.go / point_rules.go /
+// product_rules.go / product_spu_rules.go / trade_rules.go（外部测试包测试）。
 package service
 
 import (

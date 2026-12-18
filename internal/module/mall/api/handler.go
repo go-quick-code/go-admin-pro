@@ -4,7 +4,9 @@
 // 管理端全部挂受保护组（RegisterProtected，调用方需已挂载 Auth 中间件）；
 // C 端 /mall/app/* 挂公开组（RegisterPublic，无登录，handler 内会员令牌
 // 自校验 + IP 限速，issue #178 T5——spec §7 裁决 2：不动 router 三组结构）。
-// 权限码前缀 mall:member:* / mall:level:*（spec §7），requirePermission 注入
+// 权限码前缀 mall:member:* / mall:level:* / mall:point:*（会员域）、
+// mall:category:* / mall:brand:* / mall:property:* / mall:spu:*（商品域）、
+// mall:trade:*（交易域）（spec §7，ADR 0023 收敛），requirePermission 注入
 // 先例对照 pay/crm（svc + requirePermission + location）。
 package api
 
@@ -25,8 +27,9 @@ type PermissionMiddleware func(code string) gin.HandlerFunc
 type Handler struct {
 	svc  *service.Service
 	perm PermissionMiddleware
-	// location 是业务时区（ADR 0006）：T1 管理端无导出/单号日期键消费点，
-	// 预留注入先例（对照 pay/crm 的 New 签名，后续票的导出与编号直接可用）。
+	// location 是业务时区（ADR 0006）：导出端点（handler_export.go sendExcel）
+	// 消费它生成文件名日期键（response.SendXLSX，按业务时区不依赖服务器 TZ）；
+	// 注入签名对照 pay/crm 的 New。
 	location *time.Location
 	// appAuthLimiter/appBrowseLimiter 是 C 端公开端点（/mall/app/*，issue
 	// #178）的 IP 限速器：注册/登录 10 次/分钟（弱凭证暴力尝试面），令牌
