@@ -260,7 +260,7 @@ const props = withDefaults(
   },
 )
 
-const emit = defineEmits<{ success: []; rowClick: [row: any]; loaded: [rows: any[]] }>()
+const emit = defineEmits<{ success: []; rowClick: [row: any]; loaded: [rows: any[]]; reset: [] }>()
 
 const userStore = useUserStore()
 const list = ref<any[]>([])
@@ -365,6 +365,9 @@ function handleReset() {
   for (const item of props.searchItems) {
     query[item.prop] = item.type === 'select' ? undefined : ''
   }
+  // 重置筛选通知：在重新查询前同步触发，父页面可借此清空工具栏里的自定义
+  // 筛选条件（如订单页下单时间区间）；未监听 reset 的页面行为不变。
+  emit('reset')
   query.pageNo = 1
   load()
 }

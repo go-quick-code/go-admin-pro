@@ -129,9 +129,10 @@ func (s *Service) DeleteProductCategory(ctx context.Context, id int64) error {
 	return s.repo.DeleteCategory(ctx, row.ID)
 }
 
-// findCategory 取分类并做存在性校验（不存在/跨租户统一 404，不泄露存在性）。
-func (s *Service) findCategory(ctx context.Context, id int64) (*model.ProductCategory, error) {
-	row, err := s.repo.FindCategoryByID(ctx, id)
+// findCategoryByRepo 取分类并做存在性校验（不存在/跨租户统一 404，不泄露
+// 存在性）；repo 可为主仓或事务绑定仓。
+func findCategoryByRepo(ctx context.Context, repo *mallrepo.Repository, id int64) (*model.ProductCategory, error) {
+	row, err := repo.FindCategoryByID(ctx, id)
 	if err != nil {
 		return nil, err
 	}
@@ -139,6 +140,11 @@ func (s *Service) findCategory(ctx context.Context, id int64) (*model.ProductCat
 		return nil, xerr.NotFound("商品分类不存在")
 	}
 	return row, nil
+}
+
+// findCategory 取分类并做存在性校验（不存在/跨租户统一 404，不泄露存在性）。
+func (s *Service) findCategory(ctx context.Context, id int64) (*model.ProductCategory, error) {
+	return findCategoryByRepo(ctx, s.repo, id)
 }
 
 // validateCategoryParent 用全量分类做父合法性校验（纯函数见 product_rules.go）。
@@ -272,9 +278,10 @@ func (s *Service) DeleteBrand(ctx context.Context, id int64) error {
 	return s.repo.DeleteBrand(ctx, row.ID)
 }
 
-// findBrand 取品牌并做存在性校验（不存在/跨租户统一 404，不泄露存在性）。
-func (s *Service) findBrand(ctx context.Context, id int64) (*model.ProductBrand, error) {
-	row, err := s.repo.FindBrandByID(ctx, id)
+// findBrandByRepo 取品牌并做存在性校验（不存在/跨租户统一 404，不泄露
+// 存在性）；repo 可为主仓或事务绑定仓。
+func findBrandByRepo(ctx context.Context, repo *mallrepo.Repository, id int64) (*model.ProductBrand, error) {
+	row, err := repo.FindBrandByID(ctx, id)
 	if err != nil {
 		return nil, err
 	}
@@ -282,6 +289,11 @@ func (s *Service) findBrand(ctx context.Context, id int64) (*model.ProductBrand,
 		return nil, xerr.NotFound("商品品牌不存在")
 	}
 	return row, nil
+}
+
+// findBrand 取品牌并做存在性校验（不存在/跨租户统一 404，不泄露存在性）。
+func (s *Service) findBrand(ctx context.Context, id int64) (*model.ProductBrand, error) {
+	return findBrandByRepo(ctx, s.repo, id)
 }
 
 // validateBrandReq 校验品牌公共字段：名称必填 ≤64、状态枚举。返回归一化
@@ -369,9 +381,10 @@ func (s *Service) DeleteProperty(ctx context.Context, id int64) error {
 	})
 }
 
-// findProperty 取属性名并做存在性校验（不存在/跨租户统一 404，不泄露存在性）。
-func (s *Service) findProperty(ctx context.Context, id int64) (*model.ProductProperty, error) {
-	row, err := s.repo.FindPropertyByID(ctx, id)
+// findPropertyByRepo 取属性名并做存在性校验（不存在/跨租户统一 404，不泄露
+// 存在性）；repo 可为主仓或事务绑定仓。
+func findPropertyByRepo(ctx context.Context, repo *mallrepo.Repository, id int64) (*model.ProductProperty, error) {
+	row, err := repo.FindPropertyByID(ctx, id)
 	if err != nil {
 		return nil, err
 	}
@@ -379,6 +392,11 @@ func (s *Service) findProperty(ctx context.Context, id int64) (*model.ProductPro
 		return nil, xerr.NotFound("商品属性不存在")
 	}
 	return row, nil
+}
+
+// findProperty 取属性名并做存在性校验（不存在/跨租户统一 404，不泄露存在性）。
+func (s *Service) findProperty(ctx context.Context, id int64) (*model.ProductProperty, error) {
+	return findPropertyByRepo(ctx, s.repo, id)
 }
 
 // ---------- 商品属性值 ----------

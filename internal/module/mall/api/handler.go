@@ -11,13 +11,18 @@
 package api
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
+	"reflect"
+	"strings"
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/go-playground/validator/v10"
 	"github.com/go-quick-code/go-admin-pro/internal/module/mall/service"
 	"github.com/go-quick-code/go-admin-pro/internal/pkg/ratelimit"
 	"github.com/go-quick-code/go-admin-pro/internal/pkg/response"
@@ -70,7 +75,8 @@ func bindJSON(c *gin.Context, v interface{}) bool {
 // 含零字节/纯空白）视为未提供 JSON 参数、保留 DTO 零值并返回 true；非法
 // JSON、字段 binding 校验失败与超过 maxBytes 的请求体仍一律 400。请求体
 // 先用 MaxBytesReader 收口（参照 message/system 模块 bindJSONLimit 先例），
-// 避免空体容忍路径引入无界读取。
+// 避免空体容忍路径引入无界读取。用户文案统一中文并说清字段与期望，原始
+// 绑定/校验错误只写服务端日志（CODING_STANDARDS「错误与文案」）。
 func bindJSONAllowEmpty(c *gin.Context, v interface{}, maxBytes int64) bool {
 	if c.Request.Body != nil {
 		c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, maxBytes)
@@ -84,8 +90,72 @@ func bindJSONAllowEmpty(c *gin.Context, v interface{}, maxBytes int64) bool {
 		response.BadRequest(c, fmt.Sprintf("请求体过大，上限 %dKB", maxBytes>>10))
 		return false
 	}
-	response.BadRequest(c, "请求参数错误："+err.Error())
+	slog.Warn("mall 请求参数绑定失败", "path", c.FullPath(), "err", err)
+	response.BadRequest(c, bindJSONErrorMessage(v, err))
 	return false
+}
+
+// bindJSONErrorMessage 把 JSON 绑定/校验错误翻译为不暴露内部细节的中文
+// 文案：字段校验错误说明字段与期望，JSON 语法错误/字段类型不符给出通用
+// 中文提示。
+func bindJSONErrorMessage(v interface{}, err error) string {
+	var validationErrs validator.ValidationErrors
+	if errors.As(err, &validationErrs) {
+		msgs := make([]string, 0, len(validationErrs))
+		for _, fieldErr := range validationErrs {
+			msgs = append(msgs, describeValidationField(v, fieldErr))
+		}
+		return "请求参数错误：" + strings.Join(msgs, "；")
+	}
+	var typeErr *json.UnmarshalTypeError
+	if errors.As(err, &typeErr) {
+		if typeErr.Field == "" {
+			return "请求参数格式错误"
+		}
+		return fmt.Sprintf("请求参数错误：字段 %s 格式不正确", typeErr.Field)
+	}
+	var syntaxErr *json.SyntaxError
+	if errors.As(err, &syntaxErr) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return "请求体不是合法的 JSON"
+	}
+	return "请求参数错误"
+}
+
+// describeValidationField 按校验标签生成字段级中文文案（字段名取 JSON tag，
+// 与请求体键名一致）。
+func describeValidationField(v interface{}, fieldErr validator.FieldError) string {
+	field := jsonFieldName(v, fieldErr.Field())
+	switch fieldErr.Tag() {
+	case "required":
+		return fmt.Sprintf("字段 %s 不能为空", field)
+	case "max":
+		return fmt.Sprintf("字段 %s 长度不能超过 %s 字", field, fieldErr.Param())
+	case "min":
+		return fmt.Sprintf("字段 %s 长度不能少于 %s 字", field, fieldErr.Param())
+	default:
+		return fmt.Sprintf("字段 %s 不合法", field)
+	}
+}
+
+// jsonFieldName 把结构体字段名转换为 JSON 字段名（无 json tag 时回落 Go
+// 字段名），让校验失败文案与请求体键名一致。
+func jsonFieldName(v interface{}, goField string) string {
+	t := reflect.TypeOf(v)
+	for t != nil && t.Kind() == reflect.Ptr {
+		t = t.Elem()
+	}
+	if t == nil || t.Kind() != reflect.Struct {
+		return goField
+	}
+	field, ok := t.FieldByName(goField)
+	if !ok {
+		return goField
+	}
+	tag := strings.Split(field.Tag.Get("json"), ",")[0]
+	if tag == "" || tag == "-" {
+		return goField
+	}
+	return tag
 }
 
 func bindQuery(c *gin.Context, v interface{}) bool {

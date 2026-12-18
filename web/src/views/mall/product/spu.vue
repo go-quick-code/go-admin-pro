@@ -255,29 +255,28 @@ const properties = ref<any[]>([])
 const valueCache = ref<Record<number, any[]>>({})
 const brandOptions = computed(() => brands.value.map((b) => ({ label: b.name, value: b.id })))
 
-function flattenCategories(nodes: any[], prefix = ''): { id: number; label: string }[] {
+// 分类树一次遍历同时产出扁平列表（展示名解析）与叶子列表（搜索下拉只列
+// 叶子分类：后端分类筛选为精确匹配，选非叶子分类必然查不到商品）。
+function collectCategories(
+  nodes: any[],
+  prefix = '',
+): { flat: { id: number; label: string }[]; leaves: { id: number; label: string }[] } {
   const flat: { id: number; label: string }[] = []
-  for (const node of nodes || []) {
-    const label = prefix ? `${prefix} / ${node.name}` : node.name
-    flat.push({ id: node.id, label })
-    const children = Array.isArray(node.children) ? node.children : []
-    if (children.length) flat.push(...flattenCategories(children, label))
-  }
-  return flat
-}
-
-function collectLeafCategories(nodes: any[], prefix = ''): { id: number; label: string }[] {
   const leaves: { id: number; label: string }[] = []
   for (const node of nodes || []) {
     const label = prefix ? `${prefix} / ${node.name}` : node.name
+    const entry = { id: node.id, label }
+    flat.push(entry)
     const children = Array.isArray(node.children) ? node.children : []
     if (children.length === 0) {
-      leaves.push({ id: node.id, label })
+      leaves.push(entry)
     } else {
-      leaves.push(...collectLeafCategories(children, label))
+      const sub = collectCategories(children, label)
+      flat.push(...sub.flat)
+      leaves.push(...sub.leaves)
     }
   }
-  return leaves
+  return { flat, leaves }
 }
 
 function categoryName(id: number) {
@@ -499,8 +498,9 @@ onMounted(async () => {
   ])
   if (treeResult.status === 'fulfilled') {
     categoryTree.value = treeResult.value || []
-    categoryFlat.value = flattenCategories(categoryTree.value)
-    categoryLeafOptions.value = collectLeafCategories(categoryTree.value)
+    const { flat, leaves } = collectCategories(categoryTree.value)
+    categoryFlat.value = flat
+    categoryLeafOptions.value = leaves
   }
   if (brandResult.status === 'fulfilled') {
     brands.value = brandResult.value?.list || []

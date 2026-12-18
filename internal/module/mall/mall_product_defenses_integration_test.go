@@ -12,6 +12,7 @@ package mall_test
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"strings"
 	"testing"
@@ -28,13 +29,26 @@ type spuUpdateResult struct {
 	data   string
 }
 
-// waitSPULockWait 等待后台更新事务阻塞在行锁上（performance_schema 观察到锁等待）。
-func waitSPULockWait(t *testing.T, env *testutil.IntegrationEnv) {
+// waitSPULockWait 等待后台更新事务阻塞在目标 SPU 主行记录锁上（精确匹配
+// product_spu 表的等待锁与目标行 LOCK_DATA，避免其它任意锁等待造成误判）。
+func waitSPULockWait(t *testing.T, env *testutil.IntegrationEnv, spuID int64) {
 	t.Helper()
+	const query = `
+SELECT COUNT(*)
+FROM performance_schema.data_lock_waits w
+JOIN performance_schema.data_locks req ON w.REQUESTING_ENGINE_LOCK_ID = req.ENGINE_LOCK_ID
+JOIN performance_schema.data_locks blk ON w.BLOCKING_ENGINE_LOCK_ID = blk.ENGINE_LOCK_ID
+WHERE req.OBJECT_SCHEMA = DATABASE()
+  AND req.OBJECT_NAME = 'product_spu'
+  AND req.LOCK_TYPE = 'RECORD'
+  AND req.LOCK_STATUS = 'WAITING'
+  AND req.LOCK_DATA = ?
+  AND blk.OBJECT_NAME = 'product_spu'
+  AND blk.LOCK_TYPE = 'RECORD'`
 	deadline := time.Now().Add(10 * time.Second)
 	for {
 		var waits int
-		if err := env.DB.Raw("SELECT COUNT(*) FROM performance_schema.data_lock_waits").Scan(&waits).Error; err != nil {
+		if err := env.DB.Raw(query, fmt.Sprintf("%d", spuID)).Scan(&waits).Error; err != nil {
 			t.Fatalf("查询锁等待: %v", err)
 		}
 		if waits > 0 {
@@ -86,13 +100,23 @@ func TestIntegrationSPUUpdateMissingOrDeleted404(t *testing.T) {
 	}
 
 	var liveSKUs, totalSKUs int64
-	env.DB.Raw("SELECT COUNT(*) FROM product_sku WHERE spu_id = ? AND deleted_at IS NULL", spuID).Scan(&liveSKUs)
-	env.DB.Raw("SELECT COUNT(*) FROM product_sku WHERE spu_id = ?", spuID).Scan(&totalSKUs)
+	if err := env.DB.Raw(
+		"SELECT COUNT(*) FROM product_sku WHERE spu_id = ? AND deleted_at IS NULL", spuID,
+	).Scan(&liveSKUs).Error; err != nil {
+		t.Fatalf("统计未删 SKU: %v", err)
+	}
+	if err := env.DB.Raw(
+		"SELECT COUNT(*) FROM product_sku WHERE spu_id = ?", spuID,
+	).Scan(&totalSKUs).Error; err != nil {
+		t.Fatalf("统计 SKU 行: %v", err)
+	}
 	if liveSKUs != 0 || totalSKUs != 1 {
 		t.Fatalf("已软删 SPU 更新不应产生 SKU 行：live=%d total=%d（原 1 条已随删除软删）", liveSKUs, totalSKUs)
 	}
 	var name string
-	env.DB.Raw("SELECT name FROM product_spu WHERE id = ?", spuID).Scan(&name)
+	if err := env.DB.Raw("SELECT name FROM product_spu WHERE id = ?", spuID).Scan(&name).Error; err != nil {
+		t.Fatalf("读取 SPU 名称: %v", err)
+	}
 	if name != "已删更新商品" {
 		t.Fatalf("已软删 SPU 更新不应改名，实际 %q", name)
 	}
@@ -198,7 +222,7 @@ func TestIntegrationSPUUpdateConcurrentDeleteRollsBack(t *testing.T) {
 			}()
 
 			// 更新事务先做前置查询（读快照尚可见 SPU），随后阻塞在 SPU 主行锁。
-			waitSPULockWait(t, env)
+			waitSPULockWait(t, env, spuID)
 
 			// 并发删除原子提交：软删其 SKU 与 SPU 主行。
 			if _, err := lockTx.Exec(

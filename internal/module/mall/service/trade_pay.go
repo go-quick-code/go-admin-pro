@@ -494,5 +494,3 @@ func (s *Service) pointPerYuanInTx(ctx context.Context, tx *mallrepo.Repository,
 	}
 	return cur.PointPerYuan, nil
 }
-
-// orderPayPoints 已迁至 point_rules.go（OrderPayPoints），保持纯规则可单测。
