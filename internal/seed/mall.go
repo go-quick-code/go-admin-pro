@@ -99,25 +99,37 @@ func mallMenus() []sysmodel.Menu {
 }
 
 // seedMemberLevel 写入默认租户（ID=1）的「普通会员」等级种子（spec §3.1：
-// level=1 experience=0）。仅当等级表为空时写入——管理员删除/改名后重复
-// 启动不复活，保持幂等（与 seedPoolConfigs 同款守卫）。其余租户不预置：
-// C 端注册落 0（未分配），管理员首次维护等级后自行指派。
+// level=1 experience=0）。存在性守卫按默认租户 + Unscoped 判定：租户 1 只要
+// 已有任一等级行（含管理员软删/改名，或别租户数据存在时）即跳过——管理员
+// 删除/改名后重复启动不复活、不撞固定 ID 主键，别租户的行不阻止默认租户
+// 种子（其余租户不预置：C 端注册落 0 未分配，管理员首次维护等级后自行指派）。
 func seedMemberLevel(db *gorm.DB) error {
 	var count int64
-	if err := tenant.Skip(db).Model(&mallmodel.MemberLevel{}).Count(&count).Error; err != nil {
+	if err := tenant.Skip(db).Unscoped().Model(&mallmodel.MemberLevel{}).
+		Where("tenant_id = ?", 1).Count(&count).Error; err != nil {
 		return err
 	}
 	if count > 0 {
 		return nil
 	}
 	row := &mallmodel.MemberLevel{
-		BaseEntity: mallmodel.BaseEntity{ID: 1},
 		TenantID:   1,
 		Name:       "普通会员",
 		Level:      1,
 		Experience: 0,
 		Status:     mallmodel.StatusEnable,
 		Remark:     "默认等级：注册会员初始等级（level=1，experience=0）",
+	}
+	// 固定 ID 1 仅在全局未被占用（含软删行）时使用；若已被别租户的等级行
+	// 占用则退回自增（natural key 按租户隔离，仍可写入），避免跨租户数据
+	// 导致撞主键阻断默认租户种子。
+	var idTaken int64
+	if err := tenant.Skip(db).Unscoped().Model(&mallmodel.MemberLevel{}).
+		Where("id = ?", 1).Count(&idTaken).Error; err != nil {
+		return err
+	}
+	if idTaken == 0 {
+		row.BaseEntity.ID = 1
 	}
 	if err := tenant.Skip(db).Create(row).Error; err != nil {
 		return fmt.Errorf("seed member level: %w", err)
@@ -161,49 +173,57 @@ const (
 // 已预留），follow-up 晨审（spec §7 裁决 9）；MVP 以种子止血：mall 应用
 // 只绑 mock，wallet 渠道对 mall 应用发起即 409「渠道未绑定」。
 //
-// 幂等守卫是行级哨兵（pay_app 存在 app_key=mall 行即跳过），不是「表空才
-// 插」：pay_app 同时承载 pay 演示应用（pay_demo.go，5001），基础种子先行
-// 落行后「表空」永假，行级哨兵才能既保证 mall 应用常驻、又不动 pay 演示
-// 哨兵的判定域（pay_demo.go payDemoSkipReason 对 mall 固定 ID 行显式排除，
-// 两处配套）。回调地址留空（OrderNotifyURL=""）——mall 无外部回调端点，
-// 支付成功走进程内 OrderSuccessHandler 扩展点，商户回调任务投递无消费方
-// （照 demo 应用必填回调地址的差异：demo 联动依赖 HTTP 回调，mall 联动
-// 不依赖）。其余租户不预置：app_key=mall 是租户内唯一键，非默认租户的
-// 管理员经「支付应用」页自行创建（与会员等级种子「其余租户不预置」同口径）。
+// 幂等守卫是默认租户 1 + Unscoped 的固定 ID / 自然键行级哨兵（tenant 1 下
+// `id=5011` 或 `app_key=mall` 任一存在即跳过），不是「表空才插」：pay_app
+// 同时承载 pay 演示应用（pay_demo.go，5001），基础种子先行落行后「表空」永假，
+// 行级哨兵才能既保证 mall 应用常驻、又不动 pay 演示哨兵的判定域（pay_demo.go
+// payDemoSkipReason 对 mall 固定 ID 行显式排除，两处配套）。Unscoped 把软删
+// 行也视为已存在（管理员删除后不复活、复用固定 ID 不撞主键），ID 哨兵覆盖
+// 管理员改名（app_key 变更）场景；tenant 1 过滤保证别租户的 app_key=mall 行
+// 不阻止默认租户种子（反之亦然）。应用与 mock 绑定同事务写入，绑定失败整体
+// 回滚不留无 bindings 的 app。回调地址留空（OrderNotifyURL=""）——mall 无外部
+// 回调端点，支付成功走进程内 OrderSuccessHandler 扩展点，pay 侧回调地址为空
+// 时跳过建 notify_task（照 demo 应用必填回调地址的差异：demo 联动依赖 HTTP
+// 回调，mall 联动不依赖）。其余租户不预置：app_key=mall 是租户内唯一键，非
+// 默认租户的管理员经「支付应用」页自行创建（与会员等级种子「其余租户不预置」
+// 同口径）。
 func seedMallPayApp(db *gorm.DB) error {
-	var count int64
-	if err := tenant.Skip(db).Model(&paymodel.App{}).
-		Where("app_key = ?", mallservice.MallPayAppKey).Count(&count).Error; err != nil {
-		return fmt.Errorf("seed mall pay app: %w", err)
-	}
-	if count > 0 {
+	return tenant.Skip(db).Transaction(func(tx *gorm.DB) error {
+		var count int64
+		if err := tenant.Skip(tx).Unscoped().Model(&paymodel.App{}).
+			Where("tenant_id = ? AND (id = ? OR app_key = ?)", 1, mallPayAppID, mallservice.MallPayAppKey).
+			Count(&count).Error; err != nil {
+			return fmt.Errorf("seed mall pay app: %w", err)
+		}
+		if count > 0 {
+			return nil
+		}
+		app := paymodel.App{
+			BaseEntity: paymodel.BaseEntity{ID: mallPayAppID},
+			TenantID:   1,
+			AppKey:     mallservice.MallPayAppKey,
+			Name:       "商城应用",
+			Status:     paymodel.StatusEnable,
+			Remark:     "mall 交易订单挂单应用（issue #181 种子）：C 端发起支付的建单定位键，绑定 mock（wallet 待会员钱包域落地后开放，见审计 C1）",
+		}
+		if err := tenant.Skip(tx).Create(&app).Error; err != nil {
+			return fmt.Errorf("seed mall pay app: %w", err)
+		}
+		bindings := []paymodel.AppChannel{
+			{
+				BaseEntity:  paymodel.BaseEntity{ID: mallPayAppChannelMockID},
+				TenantID:    1,
+				AppID:       mallPayAppID,
+				ChannelCode: paychannel.CodeMock,
+			},
+			// wallet 绑定行（5013）刻意不写：run-11 审计 C1 止血——mall 委托
+			// 主体（数值 member_user.id）与 pay 钱包 admin 域键空间共号，绑定
+			// 即会员可花同号系统用户的钱包余额。根因修复（pay 侧 user_type
+			// 三元组改造）后在此恢复绑定并复用预留 ID 5013。
+		}
+		if err := tenant.Skip(tx).Create(&bindings).Error; err != nil {
+			return fmt.Errorf("seed mall pay app channels: %w", err)
+		}
 		return nil
-	}
-	app := paymodel.App{
-		BaseEntity: paymodel.BaseEntity{ID: mallPayAppID},
-		TenantID:   1,
-		AppKey:     mallservice.MallPayAppKey,
-		Name:       "商城应用",
-		Status:     paymodel.StatusEnable,
-		Remark:     "mall 交易订单挂单应用（issue #181 种子）：C 端发起支付的建单定位键，绑定 mock（wallet 待会员钱包域落地后开放，见审计 C1）",
-	}
-	if err := tenant.Skip(db).Create(&app).Error; err != nil {
-		return fmt.Errorf("seed mall pay app: %w", err)
-	}
-	bindings := []paymodel.AppChannel{
-		{
-			BaseEntity:  paymodel.BaseEntity{ID: mallPayAppChannelMockID},
-			TenantID:    1,
-			AppID:       mallPayAppID,
-			ChannelCode: paychannel.CodeMock,
-		},
-		// wallet 绑定行（5013）刻意不写：run-11 审计 C1 止血——mall 委托
-		// 主体（数值 member_user.id）与 pay 钱包 admin 域键空间共号，绑定
-		// 即会员可花同号系统用户的钱包余额。根因修复（pay 侧 user_type
-		// 三元组改造）后在此恢复绑定并复用预留 ID 5013。
-	}
-	if err := tenant.Skip(db).Create(&bindings).Error; err != nil {
-		return fmt.Errorf("seed mall pay app channels: %w", err)
-	}
-	return nil
+	})
 }
