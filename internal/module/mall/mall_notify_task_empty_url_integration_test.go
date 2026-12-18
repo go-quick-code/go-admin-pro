@@ -16,7 +16,8 @@ import (
 )
 
 // TestIntegrationMallPaySuccessSkipsEmptyNotifyTask mall 订单 mock 支付全链路
-// 成功（订单已支付 + 积分入账）后，pay_notify_task / pay_notify_log 零增长。
+// 成功（AppPayOrder 自动回调 → 订单已支付 + 积分入账）后，pay_notify_task /
+// pay_notify_log 零增长。
 func TestIntegrationMallPaySuccessSkipsEmptyNotifyTask(t *testing.T) {
 	env := testutil.NewIntegrationEnv(t)
 	adminToken := env.Login(t, "admin", "123456")
@@ -31,14 +32,14 @@ func TestIntegrationMallPaySuccessSkipsEmptyNotifyTask(t *testing.T) {
 		t.Fatalf("下单后 mall 订单应已挂 pay 单：%+v", mallOrder)
 	}
 
+	// mock 渠道发起支付：AppPayOrder 端点内自动回调（spec §4），响应即已支付 10。
 	submit := paySubmitOrderPay(t, env, memberToken, orderID, "mock", http.StatusOK)
-	if int8(submit["status"].(float64)) != mallmodel.TradeOrderStatusPending {
-		t.Fatalf("mock 发起后应停在待支付 0：%v", submit)
+	if int8(submit["status"].(float64)) != mallmodel.TradeOrderStatusPaid {
+		t.Fatalf("mock 发起后应自动回调为已支付 10：%v", submit)
 	}
-	payMockNotify(t, env, memberID, mallOrder.PayOrderID, "success", false)
 
 	if got := payReadMallOrder(t, env, orderID).Status; got != mallmodel.TradeOrderStatusPaid {
-		t.Fatalf("模拟回调后 mall 订单应为已支付 10，实际 %d", got)
+		t.Fatalf("自动回调后 mall 订单应为已支付 10，实际 %d", got)
 	}
 	var taskCount, logCount int64
 	if err := env.DB.Raw("SELECT COUNT(*) FROM pay_notify_task").Scan(&taskCount).Error; err != nil {

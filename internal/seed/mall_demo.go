@@ -9,14 +9,15 @@
 //	→ SPU 2 个：单规格（星皓 X1 智能手机 ¥1999）与多规格（星皓 Pod 无线耳机
 //	  ¥299，黑/白两 SKU），全部上架
 //	→ 交易链：张三加购手机 → 真实下单（SO 单号/扣库存）→ mock 渠道发起支付
-//	  → 模拟回调成功 → 订单已支付 + 积分按实付入账（+1999，order_pay）；
+//	  （AppPayOrder 端点内自动回调成功）→ 订单已支付 + 积分按实付入账
+//	  （+1999，order_pay）；
 //	  张三另留一条耳机加购（未结算，购物车页有数据）；李四加购耳机 → 下单
 //	  留待支付（下单即挂 pay 单，收银台/发起支付交互演示入口）
 //	→ 李四积分调整 +100（admin_adjust，经唯一入账入口）
 //
 // 目标：`make run-demo` / GAP_SEED_DEMO=true 后，mall 三域（会员/商品/交易）
 // 每个管理面页面都有真实数据可看；待支付订单保留交互入口，管理员/会员可
-// 亲手再走一遍「发起支付 → mock 模拟回调 → 订单已支付 + 积分入账」链路
+// 亲手再走一遍「发起支付（mock 自动回调）→ 订单已支付 + 积分入账」链路
 // （issue #183 验收「待支付+已支付各一，走真实 pay mock 链路」）。
 //
 // 时序约束（本文件最关键的设计决策）：seed.Run 在模块 service 装配之前执行
@@ -30,10 +31,11 @@
 //     （CreateMember/CreateProductCategory/CreateBrand/CreateProperty/
 //     CreatePropertyValue/CreateProductSPU/AppCreateAddress）——bcrypt 密码、
 //     规格快照反查、SPU+SKU 同事务等规则与 HTTP 端点同路径；
-//   - 交易链经 C 端真实入口（AppAddCart/AppCreateOrder/AppPayOrder）+
-//     paySvc.MockNotifyOrder 模拟回调（照 T8 集成测试手法，与 HTTP 端点同一
-//     代码路径）——SO 单号（mall_sequence 发放）、下单扣库存、订单项成交
-//     快照、pay 挂单幂等、支付联动同事务置单 + 积分入账全部为真实链路；
+//   - 交易链经 C 端真实入口（AppAddCart/AppCreateOrder/AppPayOrder）——
+//     AppPayOrder 对 mock 渠道在端点内自动触发模拟回调（spec §4「mock 渠道
+//     自动回调」，与 HTTP 端点同一代码路径）——SO 单号（mall_sequence 发放）、
+//     下单扣库存、订单项成交快照、pay 挂单幂等、支付联动同事务置单 + 积分
+//     入账全部为真实链路；
 //   - 积分只经唯一入账入口（AdjustPoint 管理端调整 + 支付联动的
 //     applyPointChangeTx 事务内核）：member_user.point_balance 与流水的
 //     「快照可重放」不变量（spec §3.4 硬约束）不允许任何直插路径——余额
@@ -66,7 +68,6 @@ import (
 	mallmodel "github.com/go-quick-code/go-admin-pro/internal/module/mall/model"
 	mallrepo "github.com/go-quick-code/go-admin-pro/internal/module/mall/repository"
 	mallservice "github.com/go-quick-code/go-admin-pro/internal/module/mall/service"
-	paydto "github.com/go-quick-code/go-admin-pro/internal/module/pay/dto"
 	payrepo "github.com/go-quick-code/go-admin-pro/internal/module/pay/repository"
 	payservice "github.com/go-quick-code/go-admin-pro/internal/module/pay/service"
 	paychannel "github.com/go-quick-code/go-admin-pro/internal/module/pay/service/channel"
@@ -322,8 +323,9 @@ func seedMallDemo(db *gorm.DB) error {
 		spu2BlackSKU := spu2Detail.Skus[0]
 
 		// 5) 交易链（C 端真实入口）：张三加购手机 → 下单（SO 单号/扣库存/
-		//    成交快照/清已结算购物车）→ mock 渠道发起支付 → 模拟回调成功
-		//    → 订单已支付 + 积分按实付入账（order_pay，唯一入账入口事务内核）。
+		//    成交快照/清已结算购物车）→ mock 渠道发起支付（AppPayOrder 端点内
+		//    自动回调成功）→ 订单已支付 + 积分按实付入账（order_pay，唯一入账
+		//    入口事务内核）。
 		if err := mallSvc.AppAddCart(member1Ctx, member1.ID, &malldto.AppCartAddReq{
 			SKUID: spu1SKU.ID, Count: 1,
 		}); err != nil {
@@ -342,10 +344,10 @@ func seedMallDemo(db *gorm.DB) error {
 		if err != nil {
 			return fmt.Errorf("演示订单 1 发起支付: %w", err)
 		}
-		if _, err := paySvc.MockNotifyOrder(member1Ctx, &paydto.MockNotifyReq{
-			OrderID: paySubmit.PayOrderID, Result: "success",
-		}); err != nil {
-			return fmt.Errorf("演示订单 1 模拟回调: %w", err)
+		// mock 渠道在 AppPayOrder 端点内自动完成模拟回调（spec §4）：返回即
+		// 已支付 10，无需（也不能）再单独调 MockNotifyOrder（无处理中发起）。
+		if paySubmit.Status != mallmodel.TradeOrderStatusPaid {
+			return fmt.Errorf("演示订单 1 支付后应为已支付 10（mock 自动回调），实际 status=%d", paySubmit.Status)
 		}
 		// 张三再留一条耳机加购（选中态，未结算）：购物车页/确认结算页有
 		// 真实数据可演示（在已支付订单之后加购，不会被下单清掉）。
@@ -355,8 +357,8 @@ func seedMallDemo(db *gorm.DB) error {
 			return fmt.Errorf("演示加购（张三·耳机）: %w", err)
 		}
 		// 李四加购耳机 → 下单留待支付：下单即挂 pay 单（linkPayOrderAfterCreate
-		// 独立事务，mock 渠道停在待支付等回调）——「发起支付 → mock 模拟回调
-		// → 联动置单」交互演示入口（issue #183 验收：待支付+已支付各一）。
+		// 独立事务）——待支付态保留作交互演示入口：发起支付即走 mock 自动回调
+		// 并联动置单（issue #183 验收：待支付+已支付各一）。
 		if err := mallSvc.AppAddCart(member2Ctx, member2.ID, &malldto.AppCartAddReq{
 			SKUID: spu2BlackSKU.ID, Count: 1,
 		}); err != nil {

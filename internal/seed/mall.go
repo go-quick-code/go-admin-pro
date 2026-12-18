@@ -100,9 +100,9 @@ func mallMenus() []sysmodel.Menu {
 
 // seedMemberLevel 写入默认租户（ID=1）的「普通会员」等级种子（spec §3.1：
 // level=1 experience=0）。存在性守卫按默认租户 + Unscoped 判定：租户 1 只要
-// 已有任一等级行（含管理员软删/改名，或别租户数据存在时）即跳过——管理员
-// 删除/改名后重复启动不复活、不撞固定 ID 主键，别租户的行不阻止默认租户
-// 种子（其余租户不预置：C 端注册落 0 未分配，管理员首次维护等级后自行指派）。
+// 已有任一等级行（含管理员软删/改名）即跳过——管理员删除/改名后重复启动
+// 不复活、不撞固定 ID 主键，别租户的行不阻止默认租户种子（其余租户不预置：
+// C 端注册落 0 未分配，管理员首次维护等级后自行指派）。
 func seedMemberLevel(db *gorm.DB) error {
 	var count int64
 	if err := tenant.Skip(db).Unscoped().Model(&mallmodel.MemberLevel{}).
