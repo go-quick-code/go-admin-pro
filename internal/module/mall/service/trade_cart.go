@@ -148,7 +148,10 @@ func (s *Service) AppListCart(ctx context.Context, userID int64) (*dto.AppCartLi
 			Count:    row.Count,
 			Selected: row.Selected,
 		}
-		sku, spu := s.loadCartSkuSpu(ctx, row)
+		sku, spu, err := s.loadCartSkuSpu(ctx, row)
+		if err != nil {
+			return nil, err
+		}
 		if sku != nil {
 			item.Properties = sku.Properties
 			item.SKUPicURL = sku.PicURL
@@ -190,17 +193,24 @@ func (s *Service) AppListCart(ctx context.Context, userID int64) (*dto.AppCartLi
 }
 
 // loadCartSkuSpu 购物车行的 SKU/SPU 现值（批量端点外单行查询——购物车行数
-// 量级小；查不到（软删/异常）返回 nil，不阻断列表）。
-func (s *Service) loadCartSkuSpu(ctx context.Context, row *model.TradeCart) (*model.ProductSKU, *model.ProductSPU) {
+// 量级小）；查不到（软删）返回 nil（不阻断列表），repo 读取失败返回并向上
+// 传播（不静默降级为「商品缺失」）。
+func (s *Service) loadCartSkuSpu(ctx context.Context, row *model.TradeCart) (*model.ProductSKU, *model.ProductSPU, error) {
 	skus, err := s.repo.ListSKUsByIDs(ctx, []int64{row.SKUID})
-	if err != nil || len(skus) == 0 {
-		return nil, nil
+	if err != nil {
+		return nil, nil, err
+	}
+	if len(skus) == 0 {
+		return nil, nil, nil
 	}
 	spus, err := s.repo.ListSPUsByIDs(ctx, []int64{row.SPUID})
-	if err != nil || len(spus) == 0 {
-		return &skus[0], nil
+	if err != nil {
+		return nil, nil, err
 	}
-	return &skus[0], &spus[0]
+	if len(spus) == 0 {
+		return &skus[0], nil, nil
+	}
+	return &skus[0], &spus[0], nil
 }
 
 // settlementLine 是试算/下单共用的结算行（购物车选中项 × SKU/SPU 现值）。

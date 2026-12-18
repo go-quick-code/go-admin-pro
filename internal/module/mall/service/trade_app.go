@@ -60,9 +60,13 @@ func (s *Service) settlementResp(ctx context.Context, userID int64, lines []sett
 	if err != nil {
 		return nil, orderAmountError(err)
 	}
+	address, err := s.defaultAddress(ctx, userID)
+	if err != nil {
+		return nil, err
+	}
 	return &dto.AppSettlementResp{
 		Items:         items,
-		Address:       s.defaultAddress(ctx, userID),
+		Address:       address,
 		TotalQuantity: amounts.TotalQuantity,
 		ItemMoney:     amounts.ItemMoney,
 		DiscountMoney: amounts.DiscountMoney,
@@ -71,20 +75,23 @@ func (s *Service) settlementResp(ctx context.Context, userID int64, lines []sett
 	}, nil
 }
 
-// defaultAddress 读默认收货地址（is_default=1，无则 null——试算不因缺地址
-// 失败，创建订单才强制）。
-func (s *Service) defaultAddress(ctx context.Context, userID int64) *dto.AppAddress {
+// defaultAddress 读默认收货地址（is_default=1；无地址返回 nil——试算不因
+// 缺地址失败，创建订单才强制）。repo 读取失败向上传播，不静默降级为无地址。
+func (s *Service) defaultAddress(ctx context.Context, userID int64) (*dto.AppAddress, error) {
 	addresses, err := s.repo.ListAllAddressesByUser(ctx, userID)
-	if err != nil || len(addresses) == 0 {
-		return nil
+	if err != nil {
+		return nil, err
+	}
+	if len(addresses) == 0 {
+		return nil, nil
 	}
 	for i := range addresses {
 		if addresses[i].IsDefault == 1 {
-			return appAddressFrom(&addresses[i])
+			return appAddressFrom(&addresses[i]), nil
 		}
 	}
 	// 无显式默认：取清单首位（ListAllAddressesByUser 默认在前、id ASC）。
-	return appAddressFrom(&addresses[0])
+	return appAddressFrom(&addresses[0]), nil
 }
 
 // appAddressFrom 规整 C 端地址视图。
