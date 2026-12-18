@@ -1,5 +1,5 @@
 <template>
-  <div class="app-container" @click.capture="onContainerClickCapture">
+  <div class="app-container">
     <ProTable
       ref="tableRef"
       :columns="columns"
@@ -7,6 +7,7 @@
       :api="pageApi"
       perm-prefix="mall:trade"
       title="交易订单"
+      @reset="onReset"
       @row-click="openDetail"
     >
       <template #toolbar>
@@ -232,16 +233,11 @@ function withTimeRange(params: any) {
 }
 const pageApi = { page: (params: any) => pageTradeOrders(withTimeRange(params)) }
 
-// ProTable 内置重置只清理 searchItems 并回第一页重查，不会触碰工具栏里的
-// 时间区间（共享组件不改，保持本票只动订单页）：在捕获阶段识别重置按钮，
-// 先清空 timeRange，随后 ProTable.handleReset 重载即按无时间区间查第一页。
-function onContainerClickCapture(event: MouseEvent) {
-  const target = event.target
-  if (!(target instanceof Element)) return
-  const button = target.closest('.search-form button')
-  if (button && button.textContent?.trim() === '重置') {
-    timeRange.value = null
-  }
+// ProTable 内置重置会清理 searchItems、触发 reset 通知并回第一页重查：
+// 监听 reset 清空工具栏里的时间区间（通知在重载前同步发出，因此随后的
+// 重新查询按无时间区间查第一页）。
+function onReset() {
+  timeRange.value = null
 }
 
 // 导出参数：复用列表筛选 + 时间区间（分页参数与空值由 ExcelActions 剔除）。

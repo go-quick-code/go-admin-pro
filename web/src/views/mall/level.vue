@@ -5,6 +5,7 @@
       :form-items="formItems"
       :search-items="searchItems"
       :api="api"
+      :default-form="defaultForm"
       perm-prefix="mall:level"
       title="会员等级"
       dialog-width="560px"
