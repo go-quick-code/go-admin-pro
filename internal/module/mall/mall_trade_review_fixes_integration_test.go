@@ -275,3 +275,26 @@ func TestIntegrationTradeDeleteCartAllOrNothing(t *testing.T) {
 		t.Fatalf("重复 ID 删除后购物车应为空：%s", api.Data)
 	}
 }
+
+// TestIntegrationPointConfigUpperBound 积分配置超上界 400（文案点名越界值与
+// 期望上界），上界 1000 合法可保存回读。
+func TestIntegrationPointConfigUpperBound(t *testing.T) {
+	env := testutil.NewIntegrationEnv(t)
+	adminToken := env.Login(t, "admin", "123456")
+
+	status, api := env.Request(t, http.MethodPut, "/mall/point-config", adminToken,
+		map[string]any{"pointPerYuan": 1001})
+	if status != http.StatusBadRequest || !strings.Contains(api.Msg, "1001") ||
+		!strings.Contains(api.Msg, "1000") {
+		t.Fatalf("pointPerYuan=1001 应 400 且文案点名值与上界，实际 HTTP %d code %d msg %q",
+			status, api.Code, api.Msg)
+	}
+	status, api = env.Request(t, http.MethodPut, "/mall/point-config", adminToken,
+		map[string]any{"pointPerYuan": 1000})
+	mustOK(t, "pointPerYuan=1000 上界保存", status, api)
+	status, api = env.Request(t, http.MethodGet, "/mall/point-config", adminToken, nil)
+	mustOK(t, "pointPerYuan 回读", status, api)
+	if got := int(parseJSON(t, string(api.Data))["pointPerYuan"].(float64)); got != 1000 {
+		t.Fatalf("回读 pointPerYuan 应为 1000，实际 %d", got)
+	}
+}

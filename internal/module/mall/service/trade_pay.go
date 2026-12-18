@@ -3,7 +3,9 @@ package service
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
+	"math"
 	"strings"
 
 	"github.com/go-quick-code/go-admin-pro/internal/module/mall/dto"
@@ -392,7 +394,10 @@ func (s *Service) HandlePaySuccess(ctx context.Context, tx *payrepo.Repository, 
 	if err != nil {
 		return err
 	}
-	points := orderPayPoints(mallOrder.PayMoney, perYuan)
+	points, err := orderPayPoints(mallOrder.PayMoney, perYuan)
+	if err != nil {
+		return err
+	}
 	if points == 0 {
 		// 实付不足 1 元（或比例为 0）：无正变动可入账，跳过（入口拒绝 0
 		// 变动；订单联动已置已支付，不受影响）。
@@ -426,13 +431,24 @@ func (s *Service) pointPerYuanInTx(ctx context.Context, tx *mallrepo.Repository,
 // orderPayPoints 计算支付入账积分：实付金额整数元 × point_per_yuan（分位
 // 舍去，向零取整——积分是 int，负实付不可能出现：pay_money 服务端定为
 // item − discount + postage 的非负结果）。perYuan ≤ 0 或实付不足 1 元 → 0。
-func orderPayPoints(payMoney money.Money, perYuan int) int {
+// 乘法以 int64 计算并用除法防溢出，结果须落在积分列 int（signed 32-bit）
+// 上限内，越界返回 400（配置上界 MaxPointPerYuan 外，超大实付仍可能触发）。
+func orderPayPoints(payMoney money.Money, perYuan int) (int, error) {
 	if perYuan <= 0 {
-		return 0
+		return 0, nil
 	}
 	yuan := payMoney.Cents() / 100
 	if yuan <= 0 {
-		return 0
+		return 0, nil
 	}
-	return int(yuan) * perYuan
+	if int64(perYuan) > math.MaxInt64/yuan {
+		return 0, xerr.BadRequest(fmt.Sprintf("订单支付积分计算溢出：实付 %s 元 × %d 积分/元",
+			payMoney, perYuan))
+	}
+	points := yuan * int64(perYuan)
+	if points > math.MaxInt32 {
+		return 0, xerr.BadRequest(fmt.Sprintf("订单支付积分超出上限：实付 %s 元 × %d 积分/元 = %d，超过上限 %d",
+			payMoney, perYuan, points, int64(math.MaxInt32)))
+	}
+	return int(points), nil
 }
