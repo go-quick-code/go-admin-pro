@@ -18,7 +18,7 @@ import (
 // 语义：非法值一律 400/409，文案说清字段与期望格式。
 //
 // 锁定的规则清单（票面验收）：
-//   - 价格非负（Money 口径：decimal(12,2)，分值存储，负数 400）；
+//   - SKU 售价必须 > 0、划线价与市场价格非负（Money 口径：decimal(12,2)，分值存储）；
 //   - 库存非负整数（负数 400，超 int 上限 400）；
 //   - 多规格至少一 SKU；单规格恰一空 properties SKU；
 //   - SKU 结构：规格项去重、主 SKU（first）至多一个（零个由服务端默认首条）；
@@ -109,11 +109,46 @@ func TestValidateNonNegativeMoney(t *testing.T) {
 		t.Fatalf("ParseMoney(-0.01): %v", err)
 	}
 	err = mallservice.ValidateNonNegativeMoney("售价", neg)
-	if err == nil || !strings.Contains(err.Error(), "售价不能为负数") {
-		t.Fatalf("负数金额应报「售价不能为负数」，实际 %v", err)
+	want := "售价 -0.01 不合法：不能为负数（期望 ≥0 的金额）"
+	if err == nil || err.Error() != want {
+		t.Fatalf("负数金额应报 %q，实际 %v", want, err)
 	}
 	if e, ok := xerr.As(err); !ok || e.Status != 400 {
 		t.Fatalf("应为 400 业务错误，实际 %v", err)
+	}
+}
+
+// TestValidatePositiveMoney SKU 售价必须大于 0（0 元会产生无法支付的订单）；
+// 正数放行，0 与负数 400 并带值与期望。
+func TestValidatePositiveMoney(t *testing.T) {
+	for _, text := range []string{"0.01", "1.00", "12.34", "9999999999.99"} {
+		m, err := money.ParseMoney(text)
+		if err != nil {
+			t.Fatalf("ParseMoney(%q): %v", text, err)
+		}
+		if err := mallservice.ValidatePositiveMoney("SKU 售价", m); err != nil {
+			t.Fatalf("正售价 %q 不应报错: %v", text, err)
+		}
+	}
+	for _, tc := range []struct {
+		text string
+		want string
+	}{
+		{"0", "SKU 售价 0.00 不合法：必须大于 0（期望 > 0 的金额）"},
+		{"0.00", "SKU 售价 0.00 不合法：必须大于 0（期望 > 0 的金额）"},
+		{"-0.01", "SKU 售价 -0.01 不合法：必须大于 0（期望 > 0 的金额）"},
+	} {
+		m, err := money.ParseMoney(tc.text)
+		if err != nil {
+			t.Fatalf("ParseMoney(%q): %v", tc.text, err)
+		}
+		err = mallservice.ValidatePositiveMoney("SKU 售价", m)
+		if err == nil || err.Error() != tc.want {
+			t.Fatalf("售价 %s 应报 %q，实际 %v", tc.text, tc.want, err)
+		}
+		if e, ok := xerr.As(err); !ok || e.Status != 400 {
+			t.Fatalf("售价 %s 应为 400 业务错误，实际 %v", tc.text, err)
+		}
 	}
 }
 
@@ -129,13 +164,13 @@ func TestValidateSKUStock(t *testing.T) {
 		stock int
 		want  string
 	}{
-		{"负库存", -1, "库存"},
-		{"超 int32 上限", 2147483648, "库存"},
+		{"负库存", -1, "SKU 库存 -1 不合法：不能为负数（期望 ≥0 的整数）"},
+		{"超 int32 上限", 2147483648, "SKU 库存 2147483648 不合法：超过上限 2147483647（期望 [0, 2147483647] 的整数）"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			err := mallservice.ValidateSKUStock(tc.stock)
-			if err == nil || !strings.Contains(err.Error(), tc.want) {
-				t.Fatalf("报错 %v 应含 %q", err, tc.want)
+			if err == nil || err.Error() != tc.want {
+				t.Fatalf("报错 %v 应等于 %q", err, tc.want)
 			}
 			if e, ok := xerr.As(err); !ok || e.Status != 400 {
 				t.Fatalf("应为 400 业务错误，实际 %v", err)

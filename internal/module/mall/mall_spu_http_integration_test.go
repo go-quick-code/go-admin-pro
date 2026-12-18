@@ -16,6 +16,7 @@ package mall_test
 
 import (
 	"net/http"
+	"strings"
 	"testing"
 
 	mallmodel "github.com/go-quick-code/go-admin-pro/internal/module/mall/model"
@@ -158,6 +159,9 @@ func TestIntegrationSPULifecycle(t *testing.T) {
 		{"负价格", http.StatusBadRequest, 400, map[string]any{
 			"categoryId": phone, "name": "NegPrice", "specType": 0,
 			"skus": []map[string]any{{"price": "-0.01"}}}},
+		{"零元售价", http.StatusBadRequest, 400, map[string]any{
+			"categoryId": phone, "name": "ZeroPrice", "specType": 0,
+			"skus": []map[string]any{{"price": "0.00"}}}},
 		{"负库存", http.StatusBadRequest, 400, map[string]any{
 			"categoryId": phone, "name": "NegStock", "specType": 0,
 			"skus": []map[string]any{{"price": "1.00", "stock": -1}}}},
@@ -354,5 +358,40 @@ func TestIntegrationSPUSoftDeleteNameHolds(t *testing.T) {
 	})
 	if status != http.StatusConflict || api.Code != 409 {
 		t.Fatalf("软删后同名重建：HTTP %d code %d msg %q，期望 409（软删行占位）", status, api.Code, api.Msg)
+	}
+}
+
+// TestIntegrationSPUUpdateDuplicateName409 更新 SPU 撞名称唯一键：应翻译为
+// 409「商品名称已存在」而非 500，且原名称不变。
+func TestIntegrationSPUUpdateDuplicateName409(t *testing.T) {
+	env := testutil.NewIntegrationEnv(t)
+	token := env.Login(t, "admin", "123456")
+
+	categoryID := mallCreateCategory(t, env, token, map[string]any{"name": "更新撞名分类"})
+	mallCreateSPU(t, env, token, map[string]any{
+		"categoryId": categoryID, "name": "已有商品A", "specType": 0,
+		"skus": []map[string]any{{"price": "10.00"}},
+	})
+	spuB := mallCreateSPU(t, env, token, map[string]any{
+		"categoryId": categoryID, "name": "商品B", "specType": 0,
+		"skus": []map[string]any{{"price": "20.00"}},
+	})
+	spuBID := int64(spuB["id"].(float64))
+
+	status, api := env.Request(t, http.MethodPut, "/mall/product/spu", token, map[string]any{
+		"id": spuBID, "categoryId": categoryID, "name": "已有商品A", "specType": 0,
+		"skus": []map[string]any{{"price": "20.00"}},
+	})
+	if status != http.StatusConflict || api.Code != 409 {
+		t.Fatalf("更新 SPU 撞名：HTTP %d code %d msg %q，期望 409", status, api.Code, api.Msg)
+	}
+	if !strings.Contains(api.Msg, "商品名称已存在") {
+		t.Fatalf("更新 SPU 撞名文案应含「商品名称已存在」，实际 %q", api.Msg)
+	}
+
+	status, api = env.Request(t, http.MethodGet, "/mall/product/spu/"+itoa(spuBID), token, nil)
+	mustOK(t, "更新失败后查详情", status, api)
+	if got := parseJSON(t, string(api.Data))["name"]; got != "商品B" {
+		t.Fatalf("更新撞名回滚后名称应保持「商品B」，实际 %v", got)
 	}
 }

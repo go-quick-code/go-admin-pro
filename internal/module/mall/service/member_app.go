@@ -68,7 +68,7 @@ func (s *Service) AppRegister(ctx context.Context, req *dto.AppRegisterReq) (*dt
 	}
 	hash, err := bcrypt.GenerateFromPassword([]byte(req.Password), bcrypt.DefaultCost)
 	if err != nil {
-		return nil, xerr.BadRequest("密码处理失败：" + err.Error())
+		return nil, xerr.Internal(err)
 	}
 	// 默认等级「普通会员」按 level=1 查询（spec §7 裁决 2/T5 任务口径）：
 	// 种子行「普通会员 level=1」在默认租户恒存在；管理员停用/删除后注册落
@@ -195,7 +195,8 @@ func (s *Service) memberProfile(ctx context.Context, row *model.MemberUser) (*dt
 }
 
 // appPasswordMinLen/appPasswordMaxLen 是 C 端注册密码的长度界（6–32，
-// issue #178 任务口径）：与管理端 ValidateMemberPassword（6–64）分立的
+// rune 口径；另受 bcrypt 72 字节上限约束，25 个汉字即 75 字节，见
+// validatePasswordByteLimit）：与管理端 ValidateMemberPassword（6–64）分立的
 // 原因——管理端建号可设 64 位密码（T1 已收敛的单测口径不动），C 端自助
 // 注册是新入口，按更紧的自助密码界收敛；登录是 bcrypt 比对不做长度校验，
 // 管理端设置的更长密码不受影响。
@@ -205,7 +206,8 @@ const (
 )
 
 // ValidateMemberAppPassword 校验 C 端注册密码：必填，6–32 位（rune 口径，
-// 照 ValidateLevelName 的 utf8mb4 字符计——中文字符不被字节长度误伤）。
+// 照 ValidateLevelName 的 utf8mb4 字符计——中文字符不被字节长度误伤），且
+// 不超过 bcrypt 的 72 字节上限（25 个汉字 = 75 字节须拦截）。
 func ValidateMemberAppPassword(password string) error {
 	trimmed := strings.TrimSpace(password)
 	if trimmed == "" {
@@ -217,7 +219,7 @@ func ValidateMemberAppPassword(password string) error {
 	if utf8.RuneCountInString(trimmed) > appPasswordMaxLen {
 		return xerr.BadRequest("密码不能超过 32 位")
 	}
-	return nil
+	return validatePasswordByteLimit(trimmed)
 }
 
 // ---------- C 端收货地址自助（规格 §4；写入唯一入口，管理端 T1 只读）----------
@@ -232,22 +234,15 @@ func (s *Service) AppListAddresses(ctx context.Context, memberID int64) ([]model
 	return s.repo.ListAllAddressesByUser(ctx, memberID)
 }
 
-// AppCreateAddress 新增收货地址：校验 → 上限 409 → 首地址自动默认 / 显式
-// 默认时同事务先清旧默认（互斥不变量：单会员至多一个 is_default=1）。
+// AppCreateAddress 新增收货地址：校验 → 事务内先锁会员行再判上限/首地址
+// 默认 → 显式默认时同事务先清旧默认再插入（互斥不变量：单会员至多一个
+// is_default=1、至多 appAddressLimit 条；锁使并发新增串行化）。
 func (s *Service) AppCreateAddress(ctx context.Context, memberID int64, req *dto.AppAddressSaveReq) (*model.MemberAddress, error) {
 	if err := ValidateAddressInput(req.ReceiverName, req.ReceiverMobile, req.Province, req.City, req.District, req.Detail); err != nil {
 		return nil, err
 	}
-	count, err := s.repo.CountAddressesByUser(ctx, memberID)
-	if err != nil {
+	if err := ValidateAddressDefault(req.IsDefault); err != nil {
 		return nil, err
-	}
-	if count >= appAddressLimit {
-		return nil, xerr.Conflict(fmt.Sprintf("收货地址最多 %d 条，请先删除不需要的地址", appAddressLimit))
-	}
-	isDefault := req.IsDefault
-	if count == 0 {
-		isDefault = 1 // 首地址强制默认：结算页默认地址语义需要非空集
 	}
 	row := &model.MemberAddress{
 		UserID:         memberID,
@@ -257,9 +252,23 @@ func (s *Service) AppCreateAddress(ctx context.Context, memberID int64, req *dto
 		City:           req.City,
 		District:       req.District,
 		Detail:         req.Detail,
-		IsDefault:      isDefault,
 	}
-	err = s.repo.Transaction(ctx, func(tx *mallrepo.Repository) error {
+	err := s.repo.Transaction(ctx, func(tx *mallrepo.Repository) error {
+		if err := lockAppMember(ctx, tx, memberID); err != nil {
+			return err
+		}
+		count, err := tx.CountAddressesByUser(ctx, memberID)
+		if err != nil {
+			return err
+		}
+		if count >= appAddressLimit {
+			return xerr.Conflict(fmt.Sprintf("收货地址最多 %d 条，请先删除不需要的地址", appAddressLimit))
+		}
+		isDefault := req.IsDefault
+		if count == 0 {
+			isDefault = 1 // 首地址强制默认：结算页默认地址语义需要非空集
+		}
+		row.IsDefault = isDefault
 		if isDefault == 1 {
 			if err := tx.ClearDefaultAddress(ctx, memberID); err != nil {
 				return err
@@ -273,24 +282,35 @@ func (s *Service) AppCreateAddress(ctx context.Context, memberID int64, req *dto
 	return row, nil
 }
 
-// AppUpdateAddress 更新收货地址：归属 404 → 校验 → 置默认时同事务清旧默认
-// → 白名单列更新（is_default=0 的更新不清他人默认位——谓词只打本行）。
+// AppUpdateAddress 更新收货地址：事务内锁会员行 → 归属 404 → 校验 → 置默认
+// 时同事务清旧默认 → 白名单列更新（is_default=0 的更新不清他人默认位——谓词
+// 只打本行）。
 func (s *Service) AppUpdateAddress(ctx context.Context, memberID, id int64, req *dto.AppAddressSaveReq) error {
 	if err := ValidateAddressInput(req.ReceiverName, req.ReceiverMobile, req.Province, req.City, req.District, req.Detail); err != nil {
 		return err
 	}
-	if _, err := s.findAppAddress(ctx, memberID, id); err != nil {
+	if err := ValidateAddressDefault(req.IsDefault); err != nil {
 		return err
 	}
-	fields := map[string]any{
-		"receiver_name":   req.ReceiverName,
-		"receiver_mobile": req.ReceiverMobile,
-		"province":        req.Province,
-		"city":            req.City,
-		"district":        req.District,
-		"detail":          req.Detail,
-	}
 	return s.repo.Transaction(ctx, func(tx *mallrepo.Repository) error {
+		if err := lockAppMember(ctx, tx, memberID); err != nil {
+			return err
+		}
+		row, err := tx.FindAddressByID(ctx, id)
+		if err != nil {
+			return err
+		}
+		if row == nil || row.UserID != memberID {
+			return xerr.NotFound("收货地址不存在")
+		}
+		fields := map[string]any{
+			"receiver_name":   req.ReceiverName,
+			"receiver_mobile": req.ReceiverMobile,
+			"province":        req.Province,
+			"city":            req.City,
+			"district":        req.District,
+			"detail":          req.Detail,
+		}
 		if req.IsDefault == 1 {
 			if err := tx.ClearDefaultAddress(ctx, memberID); err != nil {
 				return err
@@ -308,13 +328,20 @@ func (s *Service) AppUpdateAddress(ctx context.Context, memberID, id int64, req 
 	})
 }
 
-// AppSetDefaultAddress 设默认地址：归属 404 → 同事务清旧默认 + 置本行
-// （0 行 = 并发删除，报不存在）。
+// AppSetDefaultAddress 设默认地址：事务内锁会员行 → 归属 404 → 同事务清旧
+// 默认 + 置本行（0 行 = 并发删除，报不存在）。
 func (s *Service) AppSetDefaultAddress(ctx context.Context, memberID, id int64) error {
-	if _, err := s.findAppAddress(ctx, memberID, id); err != nil {
-		return err
-	}
 	return s.repo.Transaction(ctx, func(tx *mallrepo.Repository) error {
+		if err := lockAppMember(ctx, tx, memberID); err != nil {
+			return err
+		}
+		row, err := tx.FindAddressByID(ctx, id)
+		if err != nil {
+			return err
+		}
+		if row == nil || row.UserID != memberID {
+			return xerr.NotFound("收货地址不存在")
+		}
 		if err := tx.ClearDefaultAddress(ctx, memberID); err != nil {
 			return err
 		}
@@ -329,19 +356,26 @@ func (s *Service) AppSetDefaultAddress(ctx context.Context, memberID, id int64) 
 	})
 }
 
-// AppDeleteAddress 删除收货地址：归属 404 → 软删（0 行 = 并发删除同答）；
+// AppDeleteAddress 删除收货地址：事务内锁会员行 → 归属 404 → 读取默认位
+// （wasDefault，锁内读取避免与并发设默认交错）→ 软删（0 行 = 并发删除同答）；
 // 删的是默认地址且仍有剩余时自动顶位最早一条（结算页「默认地址」语义需要
 // 非空集）。删除与顶位包进同一事务（照 AppSetDefaultAddress 形状）——两步
 // 是「默认地址互斥不变量」的原子迁移：非事务下删除与顶位之间出错、或与
 // 并发 AppSetDefaultAddress 交错，可出现「会员无默认地址」或两个
 // is_default=1，结算页默认地址取值随之漂移（PR #184 审查 P2）。
 func (s *Service) AppDeleteAddress(ctx context.Context, memberID, id int64) error {
-	row, err := s.findAppAddress(ctx, memberID, id)
-	if err != nil {
-		return err
-	}
-	wasDefault := row.IsDefault == 1
 	return s.repo.Transaction(ctx, func(tx *mallrepo.Repository) error {
+		if err := lockAppMember(ctx, tx, memberID); err != nil {
+			return err
+		}
+		row, err := tx.FindAddressByID(ctx, id)
+		if err != nil {
+			return err
+		}
+		if row == nil || row.UserID != memberID {
+			return xerr.NotFound("收货地址不存在")
+		}
+		wasDefault := row.IsDefault == 1
 		rows, err := tx.DeleteAddressByID(ctx, memberID, id)
 		if err != nil {
 			return err
@@ -358,15 +392,15 @@ func (s *Service) AppDeleteAddress(ctx context.Context, memberID, id int64) erro
 	})
 }
 
-// findAppAddress 归属校验：地址不存在/跨会员/跨租户统一 404（租户插件隔离
-// + user_id 比对双防线——插件漏登记 member_address 时不静默放行）。
-func (s *Service) findAppAddress(ctx context.Context, memberID, id int64) (*model.MemberAddress, error) {
-	row, err := s.repo.FindAddressByID(ctx, id)
+// lockAppMember 在事务内对会员行加锁，串行化同一会员的全部地址写路径。
+// 会员不存在/跨租户统一 404（防御路径，C 端令牌已校验会员存在）。
+func lockAppMember(ctx context.Context, tx *mallrepo.Repository, memberID int64) error {
+	locked, err := tx.LockMemberForUpdate(ctx, memberID)
 	if err != nil {
-		return nil, err
+		return err
 	}
-	if row == nil || row.UserID != memberID {
-		return nil, xerr.NotFound("收货地址不存在")
+	if !locked {
+		return xerr.NotFound("会员不存在")
 	}
-	return row, nil
+	return nil
 }

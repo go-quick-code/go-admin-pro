@@ -14,7 +14,8 @@ import (
 // docs/mall-mvp-spec.md §3.1/§4；照 crm contact_rules.go 形状）：
 //   - 手机号必填且为 11 位大陆手机号（C 端注册/登录身份，T2 复用同一规则）；
 //   - 密码选填（管理端创建可不设，C 端注册自设；更新时空值 = 不改密码），
-//     填了须 6–64 位——bcrypt 哈希不收明文，明文只在校验后立即散列；
+//     填了须 6–64 位（按 rune 计）且不超过 bcrypt 的 72 字节上限——bcrypt
+//     哈希不收明文，明文只在校验后立即散列；
 //   - 状态枚举 0 启用 / 1 停用（数值对齐芋道 CommonStatusEnum）。
 //
 // 非法值一律 400，文案说清字段与期望格式（CODING_STANDARDS「错误与文案」）。
@@ -37,26 +38,48 @@ func ValidateMemberMobile(mobile string) error {
 	return nil
 }
 
+// bcryptMaxPasswordBytes 是 bcrypt 单次可哈希的密码字节上限（25 个汉字即
+// 75 字节，rune 长度合规也可能超过该上限，必须在散列前拦截）。
+const bcryptMaxPasswordBytes = 72
+
+// validatePasswordByteLimit 校验密码字节数不超过 bcrypt 上限（文案不暴露
+// 底层实现名，只点名实际字节数与期望上限）。
+func validatePasswordByteLimit(trimmed string) error {
+	if len(trimmed) > bcryptMaxPasswordBytes {
+		return xerr.BadRequest(fmt.Sprintf("密码过长（%d 字节）：最多 %d 字节（约 %d 个汉字）",
+			len(trimmed), bcryptMaxPasswordBytes, bcryptMaxPasswordBytes/3))
+	}
+	return nil
+}
+
 // ValidateMemberPassword 校验会员密码：选填（空/纯空白 = 不设密码或不改），
-// 非空须 6–64 位。
+// 非空须 6–64 位（rune 口径）且不超过 72 字节（bcrypt 上限）。
 func ValidateMemberPassword(password string) error {
 	trimmed := strings.TrimSpace(password)
 	if trimmed == "" {
 		return nil
 	}
-	if len(trimmed) < 6 {
+	if utf8.RuneCountInString(trimmed) < 6 {
 		return xerr.BadRequest("密码至少 6 位")
 	}
-	if len(trimmed) > 64 {
+	if utf8.RuneCountInString(trimmed) > 64 {
 		return xerr.BadRequest("密码不能超过 64 位")
 	}
-	return nil
+	return validatePasswordByteLimit(trimmed)
 }
 
 // ValidateMemberStatus 校验会员状态枚举：0 启用 / 1 停用。
 func ValidateMemberStatus(status int8) error {
 	if status != mallmodel.StatusEnable && status != mallmodel.StatusDisable {
 		return xerr.BadRequest(fmt.Sprintf("会员状态 %d 不合法：期望 0 启用 / 1 停用", status))
+	}
+	return nil
+}
+
+// ValidateLevelStatus 校验等级状态枚举：0 启用 / 1 停用。
+func ValidateLevelStatus(status int8) error {
+	if status != mallmodel.StatusEnable && status != mallmodel.StatusDisable {
+		return xerr.BadRequest(fmt.Sprintf("等级状态 %d 不合法：期望 0 启用 / 1 停用", status))
 	}
 	return nil
 }
@@ -90,12 +113,20 @@ func ValidateLevelExperience(experience int) error {
 	return nil
 }
 
+// ValidateAddressDefault 校验收货地址默认位枚举：0 否 / 1 是。
+func ValidateAddressDefault(isDefault int8) error {
+	if isDefault != 0 && isDefault != 1 {
+		return xerr.BadRequest(fmt.Sprintf("isDefault %d 不合法：期望 0 否 / 1 是", isDefault))
+	}
+	return nil
+}
+
 // ValidateAddressInput 校验收货地址输入（C 端新增/更新共用，规格 §3.1
 // member_address 列宽口径）：四项省市县+详址非空且不超列宽，联系人/手机号
 // 同宽；手机号复用会员 mobile 规则（同一 C 端身份标识，口径不分叉）。
 func ValidateAddressInput(receiverName, receiverMobile, province, city, district, detail string) error {
-	if len([]rune(receiverName)) == 0 || len([]rune(receiverName)) > 64 {
-		return xerr.BadRequest("联系人姓名必填且不超过 64 字")
+	if err := validateAddressText("联系人姓名", receiverName, 64); err != nil {
+		return err
 	}
 	if err := ValidateMemberMobile(receiverMobile); err != nil {
 		return err
@@ -103,12 +134,22 @@ func ValidateAddressInput(receiverName, receiverMobile, province, city, district
 	for _, v := range []struct{ label, val string }{
 		{"省份", province}, {"城市", city}, {"区县", district},
 	} {
-		if len([]rune(v.val)) == 0 || len([]rune(v.val)) > 64 {
-			return xerr.BadRequest(v.label + "必填且不超过 64 字")
+		if err := validateAddressText(v.label, v.val, 64); err != nil {
+			return err
 		}
 	}
-	if len([]rune(detail)) == 0 || len([]rune(detail)) > 255 {
-		return xerr.BadRequest("详细地址必填且不超过 255 字")
+	return validateAddressText("详细地址", detail, 255)
+}
+
+// validateAddressText 校验地址文本字段：必填且 ≤maxLen 字（rune 口径），
+// 文案点名字段、实际长度与上限。
+func validateAddressText(label, value string, maxLen int) error {
+	n := utf8.RuneCountInString(value)
+	if n == 0 {
+		return xerr.BadRequest(fmt.Sprintf("%s不能为空（期望 1–%d 字）", label, maxLen))
+	}
+	if n > maxLen {
+		return xerr.BadRequest(fmt.Sprintf("%s长度 %d 超过上限 %d 字", label, n, maxLen))
 	}
 	return nil
 }
