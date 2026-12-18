@@ -26,6 +26,7 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+	"time"
 
 	mallmodel "github.com/go-quick-code/go-admin-pro/internal/module/mall/model"
 	mallservice "github.com/go-quick-code/go-admin-pro/internal/module/mall/service"
@@ -443,5 +444,63 @@ func TestIntegrationTradePayIdempotentAndCancelGuard(t *testing.T) {
 	}
 	if payCountExtensions(t, env, payOrder.ID) != 2 {
 		t.Fatalf("守卫回滚不应保留本次回调的 extension 置成功（extension 恒 2）")
+	}
+
+	// 复用已关闭/过期 pay 单（PR #184 审查 P2）：pay CreateOrder 幂等快路径返回
+	// 失效原单时不再 Submit；同事务关闭 mall 订单 40 + 回补库存，409 提示重新下单。
+	tradeAddCart(t, env, memberToken, skuID, 2)
+	orderClosed := tradeCreateOrder(t, env, memberToken, addressID, "pay 单已关闭")
+	idClosed := int64(orderClosed["id"].(float64))
+	payClosed := payFindPayOrder(t, env, orderClosed["no"].(string))
+	if err := env.DB.Exec("UPDATE pay_order SET status = ? WHERE id = ?",
+		paymodel.OrderStatusClosed, payClosed.ID).Error; err != nil {
+		t.Fatalf("直改 pay 单状态: %v", err)
+	}
+	status, api = env.Request(t, http.MethodPost,
+		"/mall/app/trade/order/"+itoa(idClosed)+"/pay", memberToken,
+		map[string]any{"channelCode": "mock"})
+	if status != http.StatusConflict || !strings.Contains(api.Msg, "重新下单") {
+		t.Fatalf("已关闭 pay 单发起支付应 409 提示重新下单，实际 HTTP %d code %d msg %q",
+			status, api.Code, api.Msg)
+	}
+	mallRow = payReadMallOrder(t, env, idClosed)
+	if mallRow.Status != mallmodel.TradeOrderStatusClosed || mallRow.CloseTime == nil ||
+		!strings.Contains(mallRow.CloseReason, "支付单已关闭") {
+		t.Fatalf("已关闭 pay 单应关闭 mall 订单 40 并落 close_time/reason：%+v", mallRow)
+	}
+	if payCountExtensions(t, env, payClosed.ID) != 0 {
+		t.Fatalf("失效 pay 单不应再发起支付（extension 应为 0）")
+	}
+	if got := tradeSKUStock(t, env, adminToken, skuID); got != 2 {
+		t.Fatalf("关单应回补库存至 2，实际 %d", got)
+	}
+
+	// 已过期 pay 单（expire_time 已过）：同口径收口。
+	tradeAddCart(t, env, memberToken, skuID, 1)
+	orderExpired := tradeCreateOrder(t, env, memberToken, addressID, "pay 单已过期")
+	idExpired := int64(orderExpired["id"].(float64))
+	payExpired := payFindPayOrder(t, env, orderExpired["no"].(string))
+	if err := env.DB.Exec("UPDATE pay_order SET expire_time = ? WHERE id = ?",
+		time.Now().Add(-time.Hour), payExpired.ID).Error; err != nil {
+		t.Fatalf("直改 pay 单过期时间: %v", err)
+	}
+	status, api = env.Request(t, http.MethodPost,
+		"/mall/app/trade/order/"+itoa(idExpired)+"/pay", memberToken,
+		map[string]any{"channelCode": "mock"})
+	if status != http.StatusConflict || !strings.Contains(api.Msg, "重新下单") ||
+		!strings.Contains(api.Msg, "过期") {
+		t.Fatalf("已过期 pay 单发起支付应 409 提示过期并重新下单，实际 HTTP %d code %d msg %q",
+			status, api.Code, api.Msg)
+	}
+	mallRow = payReadMallOrder(t, env, idExpired)
+	if mallRow.Status != mallmodel.TradeOrderStatusClosed || mallRow.CloseTime == nil ||
+		!strings.Contains(mallRow.CloseReason, "支付单已过期") {
+		t.Fatalf("已过期 pay 单应关闭 mall 订单 40 并落 close_time/reason：%+v", mallRow)
+	}
+	if payCountExtensions(t, env, payExpired.ID) != 0 {
+		t.Fatalf("过期 pay 单不应再发起支付（extension 应为 0）")
+	}
+	if got := tradeSKUStock(t, env, adminToken, skuID); got != 2 {
+		t.Fatalf("关单应回补库存至 2，实际 %d", got)
 	}
 }

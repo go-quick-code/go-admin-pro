@@ -203,10 +203,12 @@ func TestIntegrationTradeCartFlow(t *testing.T) {
 	}
 	status, api = env.Request(t, http.MethodPut, "/mall/app/cart/"+itoa(cartID)+"/selected", memberToken, map[string]any{"selected": 1})
 	mustOK(t, "恢复选中", status, api)
-	// selected 非法取值 400。
+	// selected 非法取值 400（文案含非法值与 0/1 期望）。
 	status, api = env.Request(t, http.MethodPut, "/mall/app/cart/"+itoa(cartID)+"/selected", memberToken, map[string]any{"selected": 2})
-	if status != http.StatusBadRequest {
-		t.Fatalf("selected=2 应 400，实际 HTTP %d", status)
+	if status != http.StatusBadRequest || !strings.Contains(api.Msg, "2") ||
+		!strings.Contains(api.Msg, "0") || !strings.Contains(api.Msg, "1") {
+		t.Fatalf("selected=2 应 400 且文案含非法值与 0/1，实际 HTTP %d code %d msg %q",
+			status, api.Code, api.Msg)
 	}
 
 	// 售卖边界：不存在 SKU 404（不泄露存在性）；下架 SPU 409。
@@ -234,6 +236,48 @@ func TestIntegrationTradeCartFlow(t *testing.T) {
 	status, api = env.Request(t, http.MethodPost, "/mall/app/cart/delete", memberToken, map[string]any{"ids": []int64{cartID}})
 	if status != http.StatusNotFound {
 		t.Fatalf("删除不存在行应 404，实际 HTTP %d", status)
+	}
+
+	// 加购合并上限（PR #184 审查 P3）：999 + 1 合并不越过 MaxOrderItemCount(999)，
+	// 409 文案点名合并值与上限；500 + 499 边界合法，再 +1 409。
+	tradeAddCart(t, env, memberToken, skuID, 999)
+	status, api = env.Request(t, http.MethodPost, "/mall/app/cart", memberToken,
+		map[string]any{"skuId": skuID, "count": 1})
+	if status != http.StatusConflict || !strings.Contains(api.Msg, "1000") ||
+		!strings.Contains(api.Msg, "999") {
+		t.Fatalf("合并后 1000 应 409 且文案点名合并值与上限 999，实际 HTTP %d code %d msg %q",
+			status, api.Code, api.Msg)
+	}
+	status, api = env.Request(t, http.MethodGet, "/mall/app/cart", memberToken, nil)
+	mustOK(t, "合并上限回读", status, api)
+	items = parseJSON(t, string(api.Data))["items"].([]any)
+	if len(items) != 1 || items[0].(map[string]any)["count"] != float64(999) {
+		t.Fatalf("超上限加购后原行应保持 count=999：%s", api.Data)
+	}
+	cartID = int64(items[0].(map[string]any)["id"].(float64))
+	status, api = env.Request(t, http.MethodPut, "/mall/app/cart/"+itoa(cartID)+"/count", memberToken,
+		map[string]any{"count": 500})
+	mustOK(t, "改数量为 500", status, api)
+	tradeAddCart(t, env, memberToken, skuID, 499)
+	status, api = env.Request(t, http.MethodGet, "/mall/app/cart", memberToken, nil)
+	mustOK(t, "合并边界回读", status, api)
+	items = parseJSON(t, string(api.Data))["items"].([]any)
+	if len(items) != 1 || items[0].(map[string]any)["count"] != float64(999) {
+		t.Fatalf("500+499 应合并为 999：%s", api.Data)
+	}
+	status, api = env.Request(t, http.MethodPost, "/mall/app/cart", memberToken,
+		map[string]any{"skuId": skuID, "count": 1})
+	if status != http.StatusConflict {
+		t.Fatalf("999+1 应 409，实际 HTTP %d code %d msg %q", status, api.Code, api.Msg)
+	}
+
+	// C 端订单分页非法状态过滤（PR #184 审查 P3）：400 文案含非法值与五态枚举。
+	status, api = env.Request(t, http.MethodGet,
+		"/mall/app/trade/order/page?pageNo=1&pageSize=10&status=99", memberToken, nil)
+	if status != http.StatusBadRequest || !strings.Contains(api.Msg, "99") ||
+		!strings.Contains(api.Msg, "0 待支付") {
+		t.Fatalf("C 端非法状态过滤应 400 且文案含 99 与枚举，实际 HTTP %d code %d msg %q",
+			status, api.Code, api.Msg)
 	}
 }
 
@@ -383,6 +427,32 @@ func TestIntegrationTradeSettlementAndOrder(t *testing.T) {
 	// 失败回滚不吞库存（扣减与落单同事务）：库存仍 1。
 	if got := tradeSKUStock(t, env, adminToken, spu1ID); got != 1 {
 		t.Fatalf("库存不足回滚后库存应保持 1，实际 %d", got)
+	}
+
+	// 金额越界保护（PR #184 审查 P1，ADR 0007）：单价 9999999999.99 × 2 越出
+	// decimal(12,2) 上限 → 结算试算与下单均 400「金额」文案，不新增订单/不扣库存。
+	highSpuID, highSkuID := tradeCreateSaleableSPU(t, env, adminToken, "高价越界商品", "9999999999.99", 5)
+	tradeAddCart(t, env, memberToken, highSkuID, 2)
+	status, api = env.Request(t, http.MethodGet, "/mall/app/trade/settlement", memberToken, nil)
+	if status != http.StatusBadRequest || !strings.Contains(api.Msg, "金额") {
+		t.Fatalf("越界金额试算应 400 且文案点名金额，实际 HTTP %d code %d msg %q",
+			status, api.Code, api.Msg)
+	}
+	status, api = env.Request(t, http.MethodPost, "/mall/app/trade/order", memberToken,
+		map[string]any{"addressId": addressID})
+	if status != http.StatusBadRequest || !strings.Contains(api.Msg, "金额") {
+		t.Fatalf("越界金额下单应 400 且文案点名金额，实际 HTTP %d code %d msg %q",
+			status, api.Code, api.Msg)
+	}
+	var orderCount int64
+	if err := env.DB.Raw("SELECT COUNT(*) FROM trade_order").Row().Scan(&orderCount); err != nil {
+		t.Fatalf("统计订单: %v", err)
+	}
+	if orderCount != 1 {
+		t.Fatalf("越界下单不应落订单（应仍只有先前 1 笔），实际 %d 笔", orderCount)
+	}
+	if got := tradeSKUStock(t, env, adminToken, highSpuID); got != 5 {
+		t.Fatalf("越界下单不应扣库存，库存应仍为 5，实际 %d", got)
 	}
 }
 
@@ -712,5 +782,29 @@ func TestIntegrationTradeOwnershipMatrix(t *testing.T) {
 	status, api = env.Request(t, http.MethodGet, "/mall/app/trade/point-records?pageNo=1&pageSize=10&bizType=hack", tokenB, nil)
 	if status != http.StatusBadRequest {
 		t.Fatalf("非法 biz_type 过滤应 400，实际 HTTP %d", status)
+	}
+
+	// 批量删除购物车全或无（PR #184 审查 P2）：混合本人 A 行 + 他人 B 行 → 404
+	// 且整体回滚（A 行仍在）；重复 ID 去重后删除成功。
+	tradeAddCart(t, env, tokenA, skuID, 1)
+	cartAID := tradeCartFirstID(t, env, tokenA)
+	status, api = env.Request(t, http.MethodPost, "/mall/app/cart/delete", tokenA,
+		map[string]any{"ids": []int64{cartAID, cartBID}})
+	if status != http.StatusNotFound {
+		t.Fatalf("混合他人购物车 ID 删除应 404，实际 HTTP %d code %d msg %q", status, api.Code, api.Msg)
+	}
+	status, api = env.Request(t, http.MethodGet, "/mall/app/cart", tokenA, nil)
+	mustOK(t, "A 购物车回读", status, api)
+	if items := parseJSON(t, string(api.Data))["items"].([]any); len(items) != 1 ||
+		int64(items[0].(map[string]any)["id"].(float64)) != cartAID {
+		t.Fatalf("混合删除失败后 A 的购物车行应仍在：%s", api.Data)
+	}
+	status, api = env.Request(t, http.MethodPost, "/mall/app/cart/delete", tokenA,
+		map[string]any{"ids": []int64{cartAID, cartAID}})
+	mustOK(t, "重复 ID 删除购物车行", status, api)
+	status, api = env.Request(t, http.MethodGet, "/mall/app/cart", tokenA, nil)
+	mustOK(t, "A 购物车清空回读", status, api)
+	if items := parseJSON(t, string(api.Data))["items"].([]any); len(items) != 0 {
+		t.Fatalf("重复 ID 删除后购物车应为空：%s", api.Data)
 	}
 }
