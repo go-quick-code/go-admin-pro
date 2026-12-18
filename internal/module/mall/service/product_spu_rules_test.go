@@ -238,6 +238,47 @@ func TestValidateSPUSKUs(t *testing.T) {
 	}
 }
 
+// TestValidateSPUSKUCreateIDs 创建 SPU 的 SKU ID 校验：全部为 0 合法；
+// 任意非零 ID 400 并指明第几条。
+func TestValidateSPUSKUCreateIDs(t *testing.T) {
+	if err := mallservice.ValidateSPUSKUCreateIDs(nil); err != nil {
+		t.Fatalf("空列表不应报错: %v", err)
+	}
+	if err := mallservice.ValidateSPUSKUCreateIDs([]int64{0, 0}); err != nil {
+		t.Fatalf("全 0 不应报错: %v", err)
+	}
+	err := mallservice.ValidateSPUSKUCreateIDs([]int64{0, 7})
+	if err == nil || !strings.Contains(err.Error(), "第 2 条") || !strings.Contains(err.Error(), "7") {
+		t.Fatalf("非零 ID 应报 400 并指明位置与值，实际 %v", err)
+	}
+	if e, ok := xerr.As(err); !ok || e.Status != 400 {
+		t.Fatalf("应为 400 业务错误，实际 %v", err)
+	}
+}
+
+// TestValidateSPUSKUUpdateIDs 更新 SPU 的 SKU ID 去重校验：0 表新建可重复；
+// 非零 ID 重复 400 并指明重复的两条；全 0（旧式全量替换）合法。
+func TestValidateSPUSKUUpdateIDs(t *testing.T) {
+	for _, ids := range [][]int64{
+		nil,
+		{0},
+		{0, 0, 0},
+		{3, 0, 5, 0},
+	} {
+		if err := mallservice.ValidateSPUSKUUpdateIDs(ids); err != nil {
+			t.Fatalf("合法 ID 列表 %v 不应报错: %v", ids, err)
+		}
+	}
+	err := mallservice.ValidateSPUSKUUpdateIDs([]int64{3, 0, 3})
+	if err == nil || !strings.Contains(err.Error(), "重复") ||
+		!strings.Contains(err.Error(), "第 1 条") || !strings.Contains(err.Error(), "第 3 条") {
+		t.Fatalf("重复非零 ID 应报 400 并指明两条位置，实际 %v", err)
+	}
+	if e, ok := xerr.As(err); !ok || e.Status != 400 {
+		t.Fatalf("应为 400 业务错误，实际 %v", err)
+	}
+}
+
 // TestValidateSPUDelete SPU 删除约束：有订单引用 409（引用计数由 repo 查询
 // 提供——T6 trade_order 落地前恒 0，谓词调用点照 T3 countSPUsByCategory
 // 模式预留）；无引用放行。

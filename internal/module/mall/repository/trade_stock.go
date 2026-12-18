@@ -34,11 +34,11 @@ func (r *Repository) DeductSKUStock(ctx context.Context, tenantID, skuID int64, 
 // 返回影响行数（0 = 行不存在/跨租户，异常分支由 service 层报错回滚）。
 //
 // 刻意不过滤软删（无 `deleted_at IS NULL`）——这是簿记动作而非售卖动作：
-// SPU 更新是「SKU 集全量替换」（UpdateProductSPU 每次保存都软删全部旧
-// SKU，无「被订单引用禁改」守卫），在途订单引用的旧 SKU 行在保存后只以
-// 软删形态存在；取消/超时关单的回补必须能命中软删行，否则在途订单永久
-// 卡死（取消 409、关单 job 中断——PR #184 审查 P1）。扣减（DeductSKUStock）
-// 仍过滤软删：已删 SKU 不可再售。
+// SPU 保存会在全量替换（全部 SKU 不带 ID）时软删全部旧 SKU，增量保存时
+// 软删未提交的旧 SKU（UpdateProductSPU 无「被订单引用禁改」守卫），在途
+// 订单引用的旧 SKU 行在保存后只以软删形态存在；取消/超时关单的回补必须能
+// 命中软删行，否则在途订单永久卡死（取消 409、关单 job 中断——PR #184 审查
+// P1）。扣减（DeductSKUStock）仍过滤软删：已删 SKU 不可再售。
 func (r *Repository) RestoreSKUStock(ctx context.Context, tenantID, skuID int64, qty int) (int64, error) {
 	res := r.db.WithContext(ctx).Exec(
 		"UPDATE `product_sku` SET `stock` = `stock` + ?, `updated_at` = ?, `updater` = ? "+
