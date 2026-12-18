@@ -4,6 +4,7 @@ import (
 	"context"
 
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 
 	"github.com/go-quick-code/go-admin-pro/internal/module/mall/model"
 	"github.com/go-quick-code/go-admin-pro/internal/pkg/web"
@@ -40,6 +41,26 @@ func (r *Repository) FindSPUByID(ctx context.Context, id int64) (*model.ProductS
 		return nil, err
 	}
 	return &row, nil
+}
+
+// LockSPUForUpdate 事务内对 SPU 主行加排他锁并复核存在且未软删
+// （SELECT ... FOR UPDATE；租户插件自动追加 tenant_id，gorm 软删条件排除已
+// 软删行）。更新/删除 SPU 的写路径先持有该锁再做 SKU 行变更，串行化并发删
+// 除与保存，防止在已软删 SPU 下产生孤儿 SKU。未找到（不存在/跨租户/已软删）
+// 返回 (false, nil)。
+func (r *Repository) LockSPUForUpdate(ctx context.Context, id int64) (bool, error) {
+	var row model.ProductSPU
+	err := r.db.WithContext(ctx).
+		Clauses(clause.Locking{Strength: "UPDATE"}).
+		Select("id").
+		First(&row, "id = ?", id).Error
+	if err != nil {
+		if notFound(err) == nil {
+			return false, nil
+		}
+		return false, err
+	}
+	return true, nil
 }
 
 // spuQuery 组装 SPU 筛选查询。

@@ -15,23 +15,27 @@ import (
 )
 
 // product_spu.go 是商品 SPU/SKU 的管理端业务（issue #177，
-// docs/mall-mvp-spec.md §3.2/§4；issue #191 稳定 SKU ID 增量保存，
-// docs/mall-review-followup-spec.md §3）：
+// docs/mall-mvp-spec.md §3.2/§4；issue #191 稳定 SKU ID 增量保存，issue #195
+// 规格重复/详情字节/并发删 SPU 防线，docs/mall-review-followup-spec.md
+// §3/§5.4–§5.6）：
 //   - 分页（分类/品牌/状态/关键词过滤）与详情（含 SKU 列表，主 SKU 恒首位）；
 //   - 创建：category 必须存在（404）且为叶子分类（400）、brand 选填（非 0
-//     必须存在，404）、name 租户内唯一（撞键 409）、SKU 结构纯函数校验
-//    （单规格恰一空 properties SKU / 多规格至少一 SKU）、规格引用的属性值
-//     必须存在且归属对应属性（400，repo 查询）——SKU 名称快照由服务端反查
-//     写入（客户端只收 ID，名称不采纳）；携带非零 SKU ID → 400；SPU+SKU
-//     同事务落库。
+//     必须存在，404）、name 租户内唯一（撞键 409）、图文详情 UTF-8 字节
+//     ≤65535（400）、SKU 结构纯函数校验（单规格恰一空 properties SKU /
+//     多规格至少一 SKU、同 SKU 属性 ID 不重复、同 SPU SKU 规格组合不重复
+//     （忽略顺序））、规格引用的属性值必须存在且归属对应属性（400，repo
+//     查询）——SKU 名称快照由服务端反查写入（客户端只收 ID，名称不采纳）；
+//     携带非零 SKU ID → 400；SPU+SKU 同事务落库。
 //   - 更新：字段全量覆盖 + SKU 集增量/全量保存（同事务）：至少一个 SKU 带
 //     ID 时按稳定 SKU ID 增量保存（现存 ID 原地更新保留行 ID、不带 ID 新建、
 //     未提交的现存 SKU 软删，携带失效/跨租户/重复 ID 400）；全部不带 ID 时
-//     走旧式全量替换（软删全部旧 SKU 后新建）；上下架独立端点（PUT :id/status，
-//     0 下架 / 1 上架）。
+//     走旧式全量替换（软删全部旧 SKU 后新建）；事务内先锁定并复核主行存在
+//     且未软删（并发删除/不存在 404 整事务回滚，不产生孤儿 SKU）；上下架
+//     独立端点（PUT :id/status，0 下架 / 1 上架）。
 //   - 删除：守卫「被订单引用禁删」（repo.CountOrdersBySPU，T6 trade_order
-//     落地前恒 0——照 T3 countSPUsByCategory 预留谓词模式）+ 事务内级联软删
-//     全部 SKU（SKU 无独立删除端点，不可孤儿）。
+//     落地前恒 0——照 T3 countSPUsByCategory 预留谓词模式）+ 事务内先锁主行
+//     再级联软删全部 SKU（SKU 无独立删除端点，不可孤儿；与更新同锁序避免
+//     并发删除留下孤儿 SKU）。
 //
 // 字段级/结构级校验纯函数见 product_spu_rules.go（外部测试包测试）。
 
@@ -167,6 +171,16 @@ func (s *Service) UpdateProductSPU(ctx context.Context, req *dto.SPUUpdateReq) e
 		fields["status"] = normalized.status
 	}
 	err = s.repo.Transaction(ctx, func(tx *mallrepo.Repository) error {
+		// 事务内锁定并复核 SPU 主行存在且未软删（issue #195，规格 §5.6）：
+		// 与并发删除串行化；已被并发软删/不存在时返回 404 并回滚整个事务，
+		// 不在已软删 SPU 下写 SKU 形成孤儿行。覆盖增量与旧式全量替换两条路径。
+		locked, err := tx.LockSPUForUpdate(ctx, row.ID)
+		if err != nil {
+			return err
+		}
+		if !locked {
+			return xerr.NotFound("商品不存在")
+		}
 		if incremental {
 			if err := validateExistingSPUSKUs(ctx, tx, row.ID, skus); err != nil {
 				return err
@@ -314,6 +328,16 @@ func (s *Service) DeleteProductSPU(ctx context.Context, id int64) error {
 		return err
 	}
 	return s.repo.Transaction(ctx, func(tx *mallrepo.Repository) error {
+		// 与更新同锁序（先锁 SPU 主行再级联软删 SKU）：避免并发更新已持有主行
+		// 锁写入新 SKU 后，删除事务先删旧 SKU 再删主行留下孤儿 SKU（issue #195，
+		// 规格 §5.6）。
+		locked, err := tx.LockSPUForUpdate(ctx, row.ID)
+		if err != nil {
+			return err
+		}
+		if !locked {
+			return xerr.NotFound("商品不存在")
+		}
 		if err := tx.DeleteSKUsBySPU(ctx, row.ID); err != nil {
 			return err
 		}
@@ -351,6 +375,9 @@ type spuNormalized struct {
 func (s *Service) normalizeSPUReq(ctx context.Context, req *dto.SPUSaveReq) (*spuNormalized, error) {
 	name := trimString(req.Name)
 	if err := ValidateSPUName(name); err != nil {
+		return nil, err
+	}
+	if err := ValidateSPUDetail(req.Detail); err != nil {
 		return nil, err
 	}
 	specType := req.SpecType
