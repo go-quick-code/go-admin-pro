@@ -66,14 +66,15 @@ func (s *Service) RunOrderTimeoutClose(ctx context.Context) (OrderTimeoutCloseRe
 	var errs []error
 	for _, id := range tenantIDs {
 		closed, err := s.closeTimeoutOrders(tenant.WithTenantID(ctx, id), id)
+		// 租户内部分订单已关单后个别失败：closed 照常累加，错误进汇总不丢。
+		result.Closed += closed
 		if err != nil {
 			errs = append(errs, fmt.Errorf("租户 %d 超时关单失败: %w", id, err))
 			continue
 		}
-		result.Closed += closed
 	}
 	if len(errs) > 0 {
-		return result, errs[0]
+		return result, errors.Join(errs...)
 	}
 	return result, nil
 }
@@ -110,7 +111,7 @@ func (s *Service) closeTimeoutOrders(ctx context.Context, tenantID int64) (int64
 		closed += n
 	}
 	if len(errs) > 0 {
-		return closed, errs[0]
+		return closed, errors.Join(errs...)
 	}
 	return closed, nil
 }
