@@ -18,7 +18,7 @@ import (
 // internal/app（jobBindings 闭包调本入口，缺绑定拒启）。跨租户逐租户扫描
 // 与每租户结果聚合照 pay RunOrderTimeoutClose 形状（listEnabledTenants →
 // 逐租户执行 → 聚合 Closed，单租户失败记入 errs 不中断他租户）；每单关单
-// 与库存回补同事务（照取消回补形状：ClaimOrderTimeout 条件 UPDATE +
+// 与库存回补同事务（照取消回补形状：ClaimOrderClose 条件 UPDATE +
 // restoreOrderStock）。时间判定一律走 businessNow()（mall 时钟缝，issue
 // #179 T6 已落——本票只消费，拨钟测试的唯一拨点）。
 

@@ -181,7 +181,7 @@ func (r *Repository) UpdateOrderAdminRemark(ctx context.Context, orderID int64, 
 // status=0 且 created_at < cutoff（cutoff = businessNow − 15min 阈值，由
 // service 层定界；trade_order 无独立 expire_time 列，created_at 即业务时间
 // 基准）。gorm 模型查询走租户插件（ctx 携带目标租户），deleted_at 过滤由
-// 软删除机制自带。只读候选集：最终裁决是 ClaimOrderTimeout 条件 UPDATE
+// 软删除机制自带。只读候选集：最终裁决是 ClaimOrderClose 条件 UPDATE
 // （列出与认领之间的并发改动由 0 影响行数吸收，不回补不计数）。
 func (r *Repository) ListTimeoutOrders(ctx context.Context, cutoff time.Time) ([]model.TradeOrder, error) {
 	var list []model.TradeOrder

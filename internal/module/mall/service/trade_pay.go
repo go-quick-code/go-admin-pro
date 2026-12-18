@@ -113,9 +113,11 @@ func (s *Service) linkPayOrderAfterCreate(ctx context.Context, tenantID, userID 
 // ---------- C 端发起支付（POST /mall/app/trade/order/:id/pay） ----------
 
 // AppPayOrder 会员对待支付订单发起支付（issue #181）：校验订单归属与状态 →
-// 委托主体建单/复用 pay 单 → paySvc.SubmitOrder 转发起。pay 侧错误原样
-// 透传（wallet 余额不足 409、订单过期 409 等文案可区分，C 端收银台据此
-// 提示）。
+// 委托主体建单/复用 pay 单（复用单须仍待支付且未过期；已关闭/过期则关单
+// 回补库存并 409 提示重新下单）→ paySvc.SubmitOrder 转发起；mock 渠道在
+// SubmitOrder 仍待支付时以同一委托会员 ctx 自动调 MockNotifyOrder（spec §4
+// 「mock 渠道自动回调」），返回最终状态 10。pay 侧错误原样透传（wallet 余额
+// 不足 409、订单过期 409 等文案可区分，C 端收银台据此提示）。
 //
 // 委托主体（主会话裁决）：pay 的 CreateOrder/SubmitOrder 都要求 authn.From
 // 的 system 主体（UserID>0），而 mall C 端是会员——以 memberID 构造
