@@ -370,6 +370,9 @@ const flowLoading = ref(false)
 const flows = ref<any[]>([])
 const flowTotal = ref(0)
 const flowQuery = ref({ pageNo: 1, pageSize: 10 })
+// 最新请求序号：快速切换会员或翻页时丢弃过期响应，旧请求不得覆盖当前
+// 会员/当前页列表，也不得清理最新请求的 loading 或错误处理状态。
+let flowRequestSeq = 0
 
 const flowTitle = computed(() => (flowMember.value ? `积分流水：${flowMember.value.nickname || flowMember.value.mobile}` : '积分流水'))
 
@@ -384,16 +387,25 @@ function openFlows(row: any) {
 
 async function loadFlows() {
   if (!flowMember.value) return
+  const seq = ++flowRequestSeq
   flowLoading.value = true
   try {
     const data = await pagePointRecords(flowMember.value.id, {
       pageNo: flowQuery.value.pageNo,
       pageSize: flowQuery.value.pageSize,
     })
-    flows.value = data.list || []
-    flowTotal.value = data.total || 0
+    if (seq !== flowRequestSeq) return
+    flows.value = data?.list || []
+    flowTotal.value = data?.total || 0
+  } catch {
+    // 错误提示由请求拦截器统一展示；仅最新请求失败时清空列表，避免残留
+    // 上一会员/上一页数据被当作当前结果。
+    if (seq === flowRequestSeq) {
+      flows.value = []
+      flowTotal.value = 0
+    }
   } finally {
-    flowLoading.value = false
+    if (seq === flowRequestSeq) flowLoading.value = false
   }
 }
 
@@ -401,7 +413,12 @@ async function loadFlows() {
 
 const configVisible = ref(false)
 const configSubmitting = ref(false)
-const configForm = ref({ pointPerYuan: 1, remark: '' })
+// 兑换比例可被输入框清空为 null/undefined，保存前必须拦截（0 是合法值：
+// 支付不入账），不能以空值或 0 覆盖后端配置。
+const configForm = ref<{ pointPerYuan: number | null | undefined; remark: string }>({
+  pointPerYuan: 1,
+  remark: '',
+})
 
 async function openPointConfig() {
   // 先取到服务端配置再开弹窗：避免加载完成前用户拿默认值保存覆盖服务端
@@ -412,10 +429,15 @@ async function openPointConfig() {
 }
 
 async function submitPointConfig() {
+  const pointPerYuan = configForm.value.pointPerYuan
+  if (typeof pointPerYuan !== 'number' || !Number.isFinite(pointPerYuan)) {
+    ElMessage.warning('积分兑换比例不能为空')
+    return
+  }
   configSubmitting.value = true
   try {
     await updatePointConfig({
-      pointPerYuan: configForm.value.pointPerYuan,
+      pointPerYuan,
       remark: configForm.value.remark || undefined,
     })
     ElMessage.success('积分规则已保存')
