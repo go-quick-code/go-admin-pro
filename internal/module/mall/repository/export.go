@@ -36,39 +36,24 @@ func (r *Repository) ListAllOrders(ctx context.Context, f OrderFilter) ([]model.
 }
 
 // ListLevelsByIDs 按 ID 批量查等级（导出等级名解析；租户插件隔离，缺失 ID
-// 由 service 层回落展示；按 500 分块，空集合不查询）。
+// 由 service 层回落展示；按 500 分块并去重，空集合不查询）。
 func (r *Repository) ListLevelsByIDs(ctx context.Context, ids []int64) ([]model.MemberLevel, error) {
-	return QueryByIDChunks(ids, func(chunk []int64) ([]model.MemberLevel, error) {
-		var list []model.MemberLevel
-		err := r.db.WithContext(ctx).Where("id IN ?", chunk).Find(&list).Error
-		return list, err
-	})
+	return findByIDChunks[model.MemberLevel](ctx, r, ids)
 }
 
 // ListCategoriesByIDs 按 ID 批量查分类（导出分类名解析，同 ListSKUsByIDs 口径；
-// 按 500 分块）。
+// 按 500 分块并去重）。
 func (r *Repository) ListCategoriesByIDs(ctx context.Context, ids []int64) ([]model.ProductCategory, error) {
-	return QueryByIDChunks(ids, func(chunk []int64) ([]model.ProductCategory, error) {
-		var list []model.ProductCategory
-		err := r.db.WithContext(ctx).Where("id IN ?", chunk).Find(&list).Error
-		return list, err
-	})
+	return findByIDChunks[model.ProductCategory](ctx, r, ids)
 }
 
-// ListBrandsByIDs 按 ID 批量查品牌（导出品牌名解析，同上；按 500 分块）。
+// ListBrandsByIDs 按 ID 批量查品牌（导出品牌名解析，同上；按 500 分块并去重）。
 func (r *Repository) ListBrandsByIDs(ctx context.Context, ids []int64) ([]model.ProductBrand, error) {
-	return QueryByIDChunks(ids, func(chunk []int64) ([]model.ProductBrand, error) {
-		var list []model.ProductBrand
-		err := r.db.WithContext(ctx).Where("id IN ?", chunk).Find(&list).Error
-		return list, err
-	})
+	return findByIDChunks[model.ProductBrand](ctx, r, ids)
 }
 
-// ListMembersByIDs 按 ID 批量查会员（订单导出的会员列名解析，同上；按 500 分块）。
+// ListMembersByIDs 按 ID 批量查会员（订单导出的会员列名解析，同上；按 500
+// 分块并去重）。
 func (r *Repository) ListMembersByIDs(ctx context.Context, ids []int64) ([]model.MemberUser, error) {
-	return QueryByIDChunks(ids, func(chunk []int64) ([]model.MemberUser, error) {
-		var list []model.MemberUser
-		err := r.db.WithContext(ctx).Where("id IN ?", chunk).Find(&list).Error
-		return list, err
-	})
+	return findByIDChunks[model.MemberUser](ctx, r, ids)
 }

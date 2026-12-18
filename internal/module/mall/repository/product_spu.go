@@ -191,21 +191,13 @@ func (r *Repository) DeleteSKUsByIDs(ctx context.Context, spuID int64, ids []int
 }
 
 // ListSKUsByIDs 按 ID 批量查 SKU（下单/加购校验：成交快照取现值；租户插件
-// 隔离，缺失/跨租户 ID 由 service 层对账；按 500 分块，空集合不查询）。
+// 隔离，缺失/跨租户 ID 由 service 层对账；按 500 分块并去重，空集合不查询）。
 func (r *Repository) ListSKUsByIDs(ctx context.Context, ids []int64) ([]model.ProductSKU, error) {
-	return QueryByIDChunks(ids, func(chunk []int64) ([]model.ProductSKU, error) {
-		var list []model.ProductSKU
-		err := r.db.WithContext(ctx).Where("id IN ?", chunk).Find(&list).Error
-		return list, err
-	})
+	return findByIDChunks[model.ProductSKU](ctx, r, ids)
 }
 
 // ListSPUsByIDs 按 ID 批量查 SPU（下单校验全部上架 + 快照取名；租户插件
-// 隔离，缺失/跨租户 ID 由 service 层对账；按 500 分块）。
+// 隔离，缺失/跨租户 ID 由 service 层对账；按 500 分块并去重）。
 func (r *Repository) ListSPUsByIDs(ctx context.Context, ids []int64) ([]model.ProductSPU, error) {
-	return QueryByIDChunks(ids, func(chunk []int64) ([]model.ProductSPU, error) {
-		var list []model.ProductSPU
-		err := r.db.WithContext(ctx).Where("id IN ?", chunk).Find(&list).Error
-		return list, err
-	})
+	return findByIDChunks[model.ProductSPU](ctx, r, ids)
 }

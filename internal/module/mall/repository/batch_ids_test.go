@@ -148,6 +148,63 @@ func TestQueryByIDChunksMergesAcrossChunks(t *testing.T) {
 	}
 }
 
+// TestQueryByIDChunksDeduplicatesPreservingFirstOrder 重复 ID 先去重（保持首次
+// 出现顺序）再分块：重复 ID 只查询一次（同块重复与跨 500 边界重复均不拆成
+// 多块/多行），结果集语义与单次 IN 查询一致（规格 §4）。
+func TestQueryByIDChunksDeduplicatesPreservingFirstOrder(t *testing.T) {
+	// 同块重复：保序去重，只调用一次查询。
+	t.Run("同块重复保序", func(t *testing.T) {
+		var chunks [][]int64
+		got, err := mallrepo.QueryByIDChunks([]int64{5, 3, 5, 1, 3}, func(chunk []int64) ([]int64, error) {
+			chunks = append(chunks, append([]int64(nil), chunk...))
+			return chunk, nil
+		})
+		if err != nil {
+			t.Fatalf("查询报错：%v", err)
+		}
+		if len(chunks) != 1 {
+			t.Fatalf("去重后应只调用 1 次查询，实际 %d 次：%v", len(chunks), chunks)
+		}
+		assertSameIDs(t, "同块去重块内容", chunks[0], []int64{5, 3, 1})
+		assertSameIDs(t, "同块去重合并结果", got, []int64{5, 3, 1})
+	})
+
+	// 跨 500 边界重复：第 501 项重复首块首个 ID，去重后仅一块，不产生第二次查询。
+	t.Run("重复 ID 跨 500 边界只查询一次", func(t *testing.T) {
+		ids := append(batchTestIDs(500), 1)
+		var chunks [][]int64
+		got, err := mallrepo.QueryByIDChunks(ids, func(chunk []int64) ([]int64, error) {
+			chunks = append(chunks, append([]int64(nil), chunk...))
+			return chunk, nil
+		})
+		if err != nil {
+			t.Fatalf("查询报错：%v", err)
+		}
+		if len(chunks) != 1 {
+			t.Fatalf("跨边界重复去重后应只调用 1 次查询，实际 %d 次：%v", len(chunks), chunks)
+		}
+		assertSameIDs(t, "跨边界去重块内容", chunks[0], batchTestIDs(500))
+		assertSameIDs(t, "跨边界去重合并结果", got, batchTestIDs(500))
+	})
+
+	// 重复与新增混合：去重后按唯一 ID 数量分块（1..501 跨两块），第二块只含 501。
+	t.Run("跨块仍按唯一 ID 分块", func(t *testing.T) {
+		ids := append(batchTestIDs(500), 501, 1, 2, 501)
+		var chunks [][]int64
+		got, err := mallrepo.QueryByIDChunks(ids, func(chunk []int64) ([]int64, error) {
+			chunks = append(chunks, append([]int64(nil), chunk...))
+			return chunk, nil
+		})
+		if err != nil {
+			t.Fatalf("查询报错：%v", err)
+		}
+		if len(chunks) != 2 || len(chunks[0]) != 500 || len(chunks[1]) != 1 || chunks[1][0] != 501 {
+			t.Fatalf("去重分块应为 [500, 1] 且第二块为 [501]，实际 %v", chunks)
+		}
+		assertSameIDs(t, "去重分块合并结果", got, batchTestIDs(501))
+	})
+}
+
 // TestQueryByIDChunksPropagatesError 任一块查询失败时立即返回 nil + 原错误
 // （与单次查询失败语义一致，不吞错、不返回部分结果）。
 func TestQueryByIDChunksPropagatesError(t *testing.T) {
