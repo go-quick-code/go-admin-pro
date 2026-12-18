@@ -140,50 +140,57 @@ var JobSpecs = []JobSpec{
 	},
 }
 
-// seedJobs 从 JobSpecs 投影任务种子行：仅当 infra_job 为空时写入（幂等——
-// 管理员删除/改名/启停后重复启动不复活）。TenantID 显式赋 1（seed 是系统级
-// 写入路径，无租户上下文，不依赖插件回填）。
+// seedJobs 从 JobSpecs 投影任务种子行：按 handler_name（默认租户 1）逐条
+// 幂等补种——存量库升级后新增的任务规格会补插，既有行（管理员改名/启停/
+// 软删）用 Unscoped 判定为已存在而保持不动、不复活。TenantID 显式赋 1
+// （seed 是系统级写入路径，无租户上下文，不依赖插件回填）。
 func seedJobs(db *gorm.DB) error {
-	var count int64
-	if err := tenant.Skip(db).Model(&inframodel.Job{}).Count(&count).Error; err != nil {
-		return err
-	}
-	if count > 0 {
+	if len(JobSpecs) == 0 {
 		return nil
 	}
-	jobs := make([]inframodel.Job, 0, len(JobSpecs))
+	handlerNames := make([]string, 0, len(JobSpecs))
 	for _, spec := range JobSpecs {
-		jobs = append(jobs, inframodel.Job{
-			TenantID:       1,
-			Name:           spec.Name,
-			HandlerName:    spec.HandlerName,
-			HandlerParam:   spec.HandlerParam,
-			CronExpression: spec.CronExpression,
-			RetryCount:     0,
-			Status:         spec.Status,
-			Remark:         spec.Remark,
-		})
+		handlerNames = append(handlerNames, spec.HandlerName)
 	}
-	// Create 会把带 default 标签的零值列回写成数据库默认值（1 暂停），
-	// 因此在插入前先快照种子的意图状态，再逐条用 Exec 显式回写。
-	statusByHandler := make(map[string]int8, len(JobSpecs))
-	for _, spec := range JobSpecs {
-		statusByHandler[spec.HandlerName] = spec.Status
-	}
-	if err := tenant.Skip(db).Create(&jobs).Error; err != nil {
+	var existing []string
+	if err := tenant.Skip(db).Unscoped().Model(&inframodel.Job{}).
+		Where("tenant_id = ? AND handler_name IN ?", 1, handlerNames).
+		Pluck("handler_name", &existing).Error; err != nil {
 		return err
 	}
-	// GORM 对带 `default:1` 标签的零值 Status 会走「省略列 → 落库默认值」，
-	// 导致「默认启用」的任务实际以暂停状态入库（issue #63 收口 #57 遗留）。
-	// 逐条用 Exec 显式回写种子意图的状态：无论 0（启用）还是 1（暂停）都以
-	// 种子为准，避免 ORM 对带 default 标签列的省略行为影响最终状态。
-	for handlerName, status := range statusByHandler {
-		if err := tenant.Skip(db).Exec(
-			"UPDATE `infra_job` SET `status` = ? WHERE `tenant_id` = ? AND `handler_name` = ?",
-			status, 1, handlerName,
-		).Error; err != nil {
-			return fmt.Errorf("seed job status %s: %w", handlerName, err)
-		}
+	seen := make(map[string]struct{}, len(existing))
+	for _, name := range existing {
+		seen[name] = struct{}{}
 	}
-	return nil
+	return tenant.Skip(db).Transaction(func(tx *gorm.DB) error {
+		for _, spec := range JobSpecs {
+			if _, ok := seen[spec.HandlerName]; ok {
+				continue
+			}
+			job := inframodel.Job{
+				TenantID:       1,
+				Name:           spec.Name,
+				HandlerName:    spec.HandlerName,
+				HandlerParam:   spec.HandlerParam,
+				CronExpression: spec.CronExpression,
+				RetryCount:     0,
+				Status:         spec.Status,
+				Remark:         spec.Remark,
+			}
+			// GORM 对带 `default:1` 标签的零值 Status 会走「省略列 → 落库
+			// 默认值」，导致「默认启用」的任务实际以暂停状态入库（issue #63
+			// 收口 #57 遗留）。Create 后用 Exec 显式回写仅本次新插入行的状态：
+			// 已验证存在的行绝不触碰（保留管理员改名/启停/软删后的状态）。
+			if err := tenant.Skip(tx).Create(&job).Error; err != nil {
+				return fmt.Errorf("seed job %s: %w", spec.HandlerName, err)
+			}
+			if err := tenant.Skip(tx).Exec(
+				"UPDATE `infra_job` SET `status` = ? WHERE `id` = ? AND `tenant_id` = ?",
+				spec.Status, job.ID, 1,
+			).Error; err != nil {
+				return fmt.Errorf("seed job status %s: %w", spec.HandlerName, err)
+			}
+		}
+		return nil
+	})
 }
