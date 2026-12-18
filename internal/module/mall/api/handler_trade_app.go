@@ -218,8 +218,14 @@ func (h *Handler) AppGetOrder(c *gin.Context) {
 	response.OK(c, resp)
 }
 
+// appCancelOrderBodyMaxBytes 是 C 端取消订单请求体的字节上限（reason ≤200
+// 字，正常 JSON 远小于 8KB；超限仍返回 400，避免无界读取）。
+const appCancelOrderBodyMaxBytes = 8 << 10
+
 // AppCancelOrder 取消待支付订单（POST /mall/app/trade/order/:id/cancel）：
-// 状态机校验（非待支付 409）；库存回补与状态迁移同事务。
+// 状态机校验（非待支付 409）；库存回补与状态迁移同事务。请求体可省略
+// （空体 EOF 视为未提供 reason，规格 §5.3），非法 JSON/超长 reason/超大
+// 请求体仍 400。
 func (h *Handler) AppCancelOrder(c *gin.Context) {
 	memberID, ok := h.appMemberID(c)
 	if !ok {
@@ -231,7 +237,7 @@ func (h *Handler) AppCancelOrder(c *gin.Context) {
 		return
 	}
 	var req dto.AppCancelOrderReq
-	if !bindJSON(c, &req) {
+	if !bindJSONAllowEmpty(c, &req, appCancelOrderBodyMaxBytes) {
 		return
 	}
 	if err := h.svc.AppCancelOrder(c.Request.Context(), memberID, id, &req); err != nil {

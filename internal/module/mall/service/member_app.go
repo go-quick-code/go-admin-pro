@@ -234,15 +234,25 @@ func ValidateMemberAppPassword(password string) error {
 // appAddressLimit 是单会员收货地址上限。
 const appAddressLimit = 20
 
-// AppListAddresses 我的地址列表（默认置顶，上限内不分页）。
-func (s *Service) AppListAddresses(ctx context.Context, memberID int64) ([]model.MemberAddress, error) {
-	return s.repo.ListAllAddressesByUser(ctx, memberID)
+// AppListAddresses 我的地址列表（默认置顶，上限内不分页）：收窄为 C 端
+// 地址视图（与结算页默认地址同源 appAddressFrom，不含归属/审计字段）。
+func (s *Service) AppListAddresses(ctx context.Context, memberID int64) ([]dto.AppAddress, error) {
+	rows, err := s.repo.ListAllAddressesByUser(ctx, memberID)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]dto.AppAddress, 0, len(rows))
+	for i := range rows {
+		out = append(out, *appAddressFrom(&rows[i]))
+	}
+	return out, nil
 }
 
 // AppCreateAddress 新增收货地址：校验 → 事务内先锁会员行再判上限/首地址
 // 默认 → 显式默认时同事务先清旧默认再插入（互斥不变量：单会员至多一个
-// is_default=1、至多 appAddressLimit 条；锁使并发新增串行化）。
-func (s *Service) AppCreateAddress(ctx context.Context, memberID int64, req *dto.AppAddressSaveReq) (*model.MemberAddress, error) {
+// is_default=1、至多 appAddressLimit 条；锁使并发新增串行化）。响应收窄为
+// C 端地址视图（与列表/结算页同源）。
+func (s *Service) AppCreateAddress(ctx context.Context, memberID int64, req *dto.AppAddressSaveReq) (*dto.AppAddress, error) {
 	// 先 trim 再校验并落库同一份归一化值：ValidateMemberMobile 内部会 trim、
 	// validateAddressText 只数字符，原值直存会让「前后补空白」通过校验后
 	// 写入超列宽（varchar(20) 手机号）或落库全空白字段。
@@ -293,7 +303,7 @@ func (s *Service) AppCreateAddress(ctx context.Context, memberID int64, req *dto
 	if err != nil {
 		return nil, err
 	}
-	return row, nil
+	return appAddressFrom(row), nil
 }
 
 // AppUpdateAddress 更新收货地址：事务内锁会员行 → 归属 404 → 校验 → 置默认

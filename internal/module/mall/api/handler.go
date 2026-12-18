@@ -11,6 +11,10 @@
 package api
 
 import (
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -60,6 +64,28 @@ func bindJSON(c *gin.Context, v interface{}) bool {
 		return false
 	}
 	return true
+}
+
+// bindJSONAllowEmpty 与 bindJSON 同形状，但允许空请求体：空体（io.EOF，
+// 含零字节/纯空白）视为未提供 JSON 参数、保留 DTO 零值并返回 true；非法
+// JSON、字段 binding 校验失败与超过 maxBytes 的请求体仍一律 400。请求体
+// 先用 MaxBytesReader 收口（参照 message/system 模块 bindJSONLimit 先例），
+// 避免空体容忍路径引入无界读取。
+func bindJSONAllowEmpty(c *gin.Context, v interface{}, maxBytes int64) bool {
+	if c.Request.Body != nil {
+		c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, maxBytes)
+	}
+	err := c.ShouldBindJSON(v)
+	if err == nil || errors.Is(err, io.EOF) {
+		return true
+	}
+	var maxErr *http.MaxBytesError
+	if errors.As(err, &maxErr) {
+		response.BadRequest(c, fmt.Sprintf("请求体过大，上限 %dKB", maxBytes>>10))
+		return false
+	}
+	response.BadRequest(c, "请求参数错误："+err.Error())
+	return false
 }
 
 func bindQuery(c *gin.Context, v interface{}) bool {
