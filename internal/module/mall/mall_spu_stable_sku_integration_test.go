@@ -13,6 +13,7 @@
 package mall_test
 
 import (
+	"context"
 	"net/http"
 	"strings"
 	"testing"
@@ -346,6 +347,92 @@ func TestIntegrationSPUStableSKUIDErrorMatrix(t *testing.T) {
 	detailD = stableSPUDetail(t, env, token2, spuDID)
 	if detailD["name"] != "跨租户商品D" || stableSPUSKUByID(detailD, skuD) == nil {
 		t.Fatalf("跨租户 SPU 不应受影响：%v", detailD)
+	}
+}
+
+// TestIntegrationSPUUpdateDuplicateSKUIDRejectedBeforeLock 更新请求的纯校验
+// （同一请求重复 SKU ID）在事务/加锁前执行：即使 SPU 主行被其它事务持锁，
+// 携带重复 SKU ID 的更新也应立即 400，而不是先查库/等待主行锁后才失败。
+func TestIntegrationSPUUpdateDuplicateSKUIDRejectedBeforeLock(t *testing.T) {
+	env := testutil.NewIntegrationEnv(t)
+	token := env.Login(t, "admin", "123456")
+	categoryID := mallCreateCategory(t, env, token, map[string]any{"name": "锁前重复校验分类"})
+	colorProp := mallCreateProperty(t, env, token, "颜色")
+	red := mallCreatePropertyValue(t, env, token, colorProp, "红色")
+	blue := mallCreatePropertyValue(t, env, token, colorProp, "蓝色")
+
+	spu := mallCreateSPU(t, env, token, map[string]any{
+		"categoryId": categoryID, "name": "锁前重复校验商品", "specType": 1,
+		"skus": []map[string]any{
+			{"properties": []map[string]any{{"propertyId": colorProp, "valueId": red}},
+				"price": "10.00", "stock": 5, "first": true},
+			{"properties": []map[string]any{{"propertyId": colorProp, "valueId": blue}},
+				"price": "20.00", "stock": 3},
+		},
+	})
+	spuID := int64(spu["id"].(float64))
+	detail := stableSPUDetail(t, env, token, spuID)
+	redID := int64(stableSPUSKUByValueID(detail, red)["id"].(float64))
+
+	sqlDB, err := env.DB.DB()
+	if err != nil {
+		t.Fatalf("取底层 sql.DB: %v", err)
+	}
+	lockTx, err := sqlDB.BeginTx(context.Background(), nil)
+	if err != nil {
+		t.Fatalf("开启锁事务: %v", err)
+	}
+	defer lockTx.Rollback()
+	var lockedID int64
+	if err := lockTx.QueryRow(
+		"SELECT id FROM product_spu WHERE id = ? AND deleted_at IS NULL FOR UPDATE", spuID,
+	).Scan(&lockedID); err != nil {
+		t.Fatalf("锁定 SPU 主行: %v", err)
+	}
+
+	type updateResult struct {
+		status int
+		code   int
+		msg    string
+	}
+	done := make(chan updateResult, 1)
+	go func() {
+		status, api := env.Request(t, http.MethodPut, "/mall/product/spu", token, map[string]any{
+			"id": spuID, "categoryId": categoryID, "name": "锁前重复校验商品-改", "specType": 1,
+			"skus": []map[string]any{
+				{"id": redID,
+					"properties": []map[string]any{{"propertyId": colorProp, "valueId": red}},
+					"price":      "11.00", "stock": 6, "first": true},
+				{"id": redID,
+					"properties": []map[string]any{{"propertyId": colorProp, "valueId": blue}},
+					"price":      "12.00", "stock": 7},
+			},
+		})
+		done <- updateResult{status: status, code: api.Code, msg: api.Msg}
+	}()
+
+	select {
+	case res := <-done:
+		if res.status != http.StatusBadRequest || res.code != 400 || !strings.Contains(res.msg, "重复") {
+			t.Fatalf("重复 SKU ID 更新应 400 且说明重复，实际 HTTP %d code %d msg %q",
+				res.status, res.code, res.msg)
+		}
+	case <-time.After(3 * time.Second):
+		_ = lockTx.Rollback()
+		select {
+		case <-done:
+		case <-time.After(3 * time.Second):
+		}
+		t.Fatalf("重复 SKU ID 纯校验应在加锁前失败，不应阻塞在 SPU 主行锁上")
+	}
+
+	// 失败请求不改动存量。
+	detail = stableSPUDetail(t, env, token, spuID)
+	if detail["name"] != "锁前重复校验商品" {
+		t.Fatalf("失败更新不应改 SPU 名称：%v", detail["name"])
+	}
+	if skus := detail["skus"].([]any); len(skus) != 2 {
+		t.Fatalf("失败更新不应改变 SKU 集：%v", detail)
 	}
 }
 

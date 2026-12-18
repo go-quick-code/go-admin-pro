@@ -1,6 +1,7 @@
 package service_test
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 
@@ -79,9 +80,9 @@ func TestValidateSPUDetail(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			err := mallservice.ValidateSPUDetail(tc.detail)
-			if err == nil || !strings.Contains(err.Error(), "65535") ||
-				!strings.Contains(err.Error(), "字节") || !strings.Contains(err.Error(), "图文详情") {
-				t.Fatalf("%s 应 400 并说明字节上限，实际 %v", tc.name, err)
+			want := fmt.Sprintf("图文详情过长：当前 %d 字节，UTF-8 编码后不能超过 65535 字节", len(tc.detail))
+			if err == nil || err.Error() != want {
+				t.Fatalf("%s 应 400 并说明当前字节数与上限，期望 %q，实际 %v", tc.name, want, err)
 			}
 			if e, ok := xerr.As(err); !ok || e.Status != 400 {
 				t.Fatalf("%s 应为 400 业务错误，实际 %v", tc.name, err)

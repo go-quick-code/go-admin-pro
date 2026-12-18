@@ -76,8 +76,8 @@ const SPUDetailMaxBytes = 65535
 func ValidateSPUDetail(detail string) error {
 	if len(detail) > SPUDetailMaxBytes {
 		return xerr.BadRequest(fmt.Sprintf(
-			"图文详情过长：当前 %d 字节，UTF-8 编码后不能超过 %d 字节（期望不超过 %d 字节）",
-			len(detail), SPUDetailMaxBytes, SPUDetailMaxBytes))
+			"图文详情过长：当前 %d 字节，UTF-8 编码后不能超过 %d 字节",
+			len(detail), SPUDetailMaxBytes))
 	}
 	return nil
 }
