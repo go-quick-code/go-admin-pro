@@ -17,16 +17,17 @@ import (
 // 形状）：
 //   - SPU：名称必填 ≤128（rune 口径）、上下架状态枚举 0 下架 / 1 上架、
 //     规格类型枚举 0 单规格 / 1 多规格、市场价格非负（Money 口径）；
-//   - SKU：价格/划线价非负（Money）、库存非负整数（[0, MaxInt32]，DB 列
-//     int 上限）、结构（单规格恰一空 properties SKU / 多规格至少一 SKU 且
-//     每条至少一个规格项、规格项 (propertyId,valueId) 去重、主 SKU 至多一个
-//     ——零个由服务端默认首条，见 service/product_spu.go）；
+//   - SKU：售价必须 > 0（0 元订单无法支付）、划线价非负（Money）、库存
+//     非负整数（[0, MaxInt32]，DB 列 int 上限）、结构（单规格恰一空
+//     properties SKU / 多规格至少一 SKU 且每条至少一个规格项、规格项
+//     (propertyId,valueId) 去重、主 SKU 至多一个——零个由服务端默认首条，
+//     见 service/product_spu.go）；
 //   - 删除约束谓词：SPU「有订单引用禁删」（计数由 repo.CountOrdersBySPU
 //     提供，T6 trade_order 落地前恒 0——照 T3 countSPUsByCategory 模式预留
 //     接线点）、品牌「被 SPU 引用禁删」（T4 接线 T3 预留）。
 //
 // 规格引用的 propertyValueId 存在性与 value 归属属性（repo 查询，带 IO）不
-// 在本文件——见 service/product_spu.go resolveSKUProperties。
+// 在本文件——见 service/product_spu.go lookupPropertyValue。
 //
 // 非法值一律 400（删除约束 409），文案说清字段与期望格式（CODING_STANDARDS
 // 「错误与文案」）。name 撞键 409 由 service 层翻译，不在本文件（纯函数无 IO）。
@@ -79,10 +80,19 @@ func ValidateSPUSpecType(specType int8) error {
 
 // ValidateNonNegativeMoney 校验金额非负（Money 口径：decimal(12,2) 分值存储，
 // 类型已保证精度与两位小数，这里只锁符号语义——负数 400）。label 进文案，
-// 如「售价」「市场价格」。
+// 如「市场价格」「SKU 划线价」。
 func ValidateNonNegativeMoney(label string, m money.Money) error {
 	if m.Cents() < 0 {
-		return xerr.BadRequest(label + "不能为负数")
+		return xerr.BadRequest(fmt.Sprintf("%s %s 不合法：不能为负数（期望 ≥0 的金额）", label, m))
+	}
+	return nil
+}
+
+// ValidatePositiveMoney 校验金额必须大于 0（SKU 售价：0 元 SKU 会产出无法
+// 支付的订单——pay CreateOrder 拒绝 Price <= 0）。label 进文案。
+func ValidatePositiveMoney(label string, m money.Money) error {
+	if m.Cents() <= 0 {
+		return xerr.BadRequest(fmt.Sprintf("%s %s 不合法：必须大于 0（期望 > 0 的金额）", label, m))
 	}
 	return nil
 }
@@ -91,10 +101,11 @@ func ValidateNonNegativeMoney(label string, m money.Money) error {
 // T6 下单按行锁条件扣减，负库存无意义）。
 func ValidateSKUStock(stock int) error {
 	if stock < 0 {
-		return xerr.BadRequest("SKU 库存不能为负数")
+		return xerr.BadRequest(fmt.Sprintf("SKU 库存 %d 不合法：不能为负数（期望 ≥0 的整数）", stock))
 	}
 	if stock > math.MaxInt32 {
-		return xerr.BadRequest(fmt.Sprintf("SKU 库存 %d 超过上限 %d", stock, int64(math.MaxInt32)))
+		return xerr.BadRequest(fmt.Sprintf("SKU 库存 %d 不合法：超过上限 %d（期望 [0, %d] 的整数）",
+			stock, int64(math.MaxInt32), int64(math.MaxInt32)))
 	}
 	return nil
 }

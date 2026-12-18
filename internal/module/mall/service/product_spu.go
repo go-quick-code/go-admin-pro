@@ -305,7 +305,8 @@ type skuPropertySnapshot struct {
 //  1. 拍平 dto → 纯函数结构校验（单/多规格 SKU 数量、规格项、主 SKU 至多一个）；
 //  2. 逐规格项校验引用：属性值必须存在（400，跨租户/软删不可见）、必须归属
 //     所声明的属性（400）、属性名存在（400）——名称快照反查带缓存；
-//  3. 金额非负 + 库存非负（纯函数）；主 SKU 缺省取首条（前端不选也能落库）。
+//  3. SKU 售价必须 > 0、划线价非负、库存非负（纯函数）；主 SKU 缺省取
+//     首条（前端不选也能落库）。
 //
 // spuID 传 0 表示创建场景（SPU ID 落库后由调用方回填）。
 func (s *Service) buildSKUs(ctx context.Context, specType int8, reqs []dto.SPUSkuReq, spuID int64) ([]model.ProductSKU, error) {
@@ -365,7 +366,7 @@ func (s *Service) buildSKUs(ctx context.Context, specType int8, reqs []dto.SPUSk
 		if req.MarketPrice != nil {
 			marketPrice = *req.MarketPrice
 		}
-		if err := ValidateNonNegativeMoney("SKU 售价", req.Price); err != nil {
+		if err := ValidatePositiveMoney("SKU 售价", req.Price); err != nil {
 			return nil, err
 		}
 		if err := ValidateNonNegativeMoney("SKU 划线价", marketPrice); err != nil {

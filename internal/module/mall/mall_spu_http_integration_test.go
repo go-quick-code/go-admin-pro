@@ -159,6 +159,9 @@ func TestIntegrationSPULifecycle(t *testing.T) {
 		{"负价格", http.StatusBadRequest, 400, map[string]any{
 			"categoryId": phone, "name": "NegPrice", "specType": 0,
 			"skus": []map[string]any{{"price": "-0.01"}}}},
+		{"零元售价", http.StatusBadRequest, 400, map[string]any{
+			"categoryId": phone, "name": "ZeroPrice", "specType": 0,
+			"skus": []map[string]any{{"price": "0.00"}}}},
 		{"负库存", http.StatusBadRequest, 400, map[string]any{
 			"categoryId": phone, "name": "NegStock", "specType": 0,
 			"skus": []map[string]any{{"price": "1.00", "stock": -1}}}},
