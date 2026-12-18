@@ -217,3 +217,61 @@ func TestIntegrationTradeCreateOrderDeletesOnlySettledCarts(t *testing.T) {
 		t.Fatalf("保留行应为新加购 B 且 selected=1：%s", api.Data)
 	}
 }
+
+// TestIntegrationTradeDeleteCartAllOrNothing 批量删除购物车全或无：ids 含
+// 本人 ID + 他人/不存在 ID 时 404 且整体回滚（本人行仍在，无部分删除）；
+// 重复 ID 去重后正常删除。
+func TestIntegrationTradeDeleteCartAllOrNothing(t *testing.T) {
+	env := testutil.NewIntegrationEnv(t)
+	adminToken := env.Login(t, "admin", "123456")
+	_, skuID := tradeCreateSaleableSPU(t, env, adminToken, "批量删车商品", "6.00", 10)
+	memberA := tradeAdminCreateMember(t, env, adminToken, "13891009004")
+	tokenA := tradeMemberToken(t, env, memberA)
+	memberB := tradeAdminCreateMember(t, env, adminToken, "13891009005")
+	tokenB := tradeMemberToken(t, env, memberB)
+
+	tradeAddCart(t, env, tokenA, skuID, 1)
+	tradeAddCart(t, env, tokenB, skuID, 1)
+	cartA := tradeCartFirstID(t, env, tokenA)
+	cartB := tradeCartFirstID(t, env, tokenB)
+
+	// 混合本人 + 他人 ID：404 且本人行仍在（全或无）。
+	status, api := env.Request(t, http.MethodPost, "/mall/app/cart/delete", tokenA,
+		map[string]any{"ids": []int64{cartA, cartB}})
+	if status != http.StatusNotFound {
+		t.Fatalf("混合他人购物车 ID 删除应 404，实际 HTTP %d code %d msg %q", status, api.Code, api.Msg)
+	}
+	status, api = env.Request(t, http.MethodGet, "/mall/app/cart", tokenA, nil)
+	mustOK(t, "A 购物车回读", status, api)
+	if items := parseJSON(t, string(api.Data))["items"].([]any); len(items) != 1 ||
+		int64(items[0].(map[string]any)["id"].(float64)) != cartA {
+		t.Fatalf("混合删除失败后 A 的购物车行应仍在：%s", api.Data)
+	}
+	status, api = env.Request(t, http.MethodGet, "/mall/app/cart", tokenB, nil)
+	mustOK(t, "B 购物车回读", status, api)
+	if items := parseJSON(t, string(api.Data))["items"].([]any); len(items) != 1 {
+		t.Fatalf("混合删除失败后 B 的购物车行应仍在：%s", api.Data)
+	}
+
+	// 混合本人 + 不存在 ID：404 且本人行仍在。
+	status, api = env.Request(t, http.MethodPost, "/mall/app/cart/delete", tokenA,
+		map[string]any{"ids": []int64{cartA, 999999999}})
+	if status != http.StatusNotFound {
+		t.Fatalf("混合不存在购物车 ID 删除应 404，实际 HTTP %d code %d msg %q", status, api.Code, api.Msg)
+	}
+	status, api = env.Request(t, http.MethodGet, "/mall/app/cart", tokenA, nil)
+	mustOK(t, "A 购物车再回读", status, api)
+	if items := parseJSON(t, string(api.Data))["items"].([]any); len(items) != 1 {
+		t.Fatalf("失败后 A 的购物车行应仍在：%s", api.Data)
+	}
+
+	// 重复 ID 去重后删除成功。
+	status, api = env.Request(t, http.MethodPost, "/mall/app/cart/delete", tokenA,
+		map[string]any{"ids": []int64{cartA, cartA}})
+	mustOK(t, "重复 ID 删除购物车行", status, api)
+	status, api = env.Request(t, http.MethodGet, "/mall/app/cart", tokenA, nil)
+	mustOK(t, "A 购物车清空回读", status, api)
+	if items := parseJSON(t, string(api.Data))["items"].([]any); len(items) != 0 {
+		t.Fatalf("重复 ID 删除后购物车应为空：%s", api.Data)
+	}
+}

@@ -99,20 +99,32 @@ func (s *Service) AppSelectCart(ctx context.Context, userID, cartID int64, selec
 	return nil
 }
 
-// AppDeleteCart 删除购物车行（POST /mall/app/cart/delete，批量）：IDs 非空；
-// 行不存在/跨会员 404（全或无：任一不可见即 404，不部分删除）。
+// AppDeleteCart 删除购物车行（POST /mall/app/cart/delete，批量）：IDs 去重
+// 后事务内删除，影响行数必须等于去重后的数量；不等（含他人/不存在 ID）整体
+// 回滚 + 404——全或无，不部分删除（防越权/脏 ID 静默吞掉部分行）。
 func (s *Service) AppDeleteCart(ctx context.Context, userID int64, ids []int64) error {
 	if len(ids) == 0 {
 		return xerr.BadRequest("请选择要删除的购物车项")
 	}
-	rows, err := s.repo.DeleteCartRows(ctx, userID, ids)
-	if err != nil {
-		return err
+	unique := make([]int64, 0, len(ids))
+	seen := make(map[int64]struct{}, len(ids))
+	for _, id := range ids {
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+		unique = append(unique, id)
 	}
-	if rows == 0 {
-		return xerr.NotFound("购物车项不存在")
-	}
-	return nil
+	return s.repo.Transaction(ctx, func(tx *mallrepo.Repository) error {
+		rows, err := tx.DeleteCartRows(ctx, userID, unique)
+		if err != nil {
+			return err
+		}
+		if rows != int64(len(unique)) {
+			return xerr.NotFound("购物车项不存在")
+		}
+		return nil
+	})
 }
 
 // AppListCart 我的购物车（GET /mall/app/cart）：全量行 + SKU 现价/现库存/
