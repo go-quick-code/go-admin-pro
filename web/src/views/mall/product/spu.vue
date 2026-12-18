@@ -13,6 +13,15 @@
       dialog-width="960px"
       :action-width="210"
     >
+      <template #toolbar>
+        <!-- 导出（mall:spu:export）：复用列表筛选，空值/分页由 ExcelActions 剔除。 -->
+        <ExcelActions
+          title="商品SPU"
+          export-perm="mall:spu:export"
+          :export-action="exportProductSPUs"
+          :export-params="exportParams"
+        />
+      </template>
       <template #cell-picUrl="{ row }">
         <el-image
           v-if="row.picUrl"
@@ -205,6 +214,7 @@
 import { computed, onMounted, ref } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import ProTable from '@/components/ProTable.vue'
+import ExcelActions from '@/components/ExcelActions.vue'
 import { formatTime } from '@/utils/format'
 import {
   pageProductSPUs,
@@ -217,6 +227,7 @@ import {
   pageBrands,
   pageProperties,
   listPropertyValues,
+  exportProductSPUs,
 } from '@/api/mall'
 import { useUserStore } from '@/stores/user'
 
@@ -229,6 +240,11 @@ const userStore = useUserStore()
 const canUpdate = computed(() => userStore.hasPerm('mall:spu:update'))
 
 const tableRef = ref()
+// 导出参数：取当前列表筛选（分页参数与空值由 ExcelActions 剔除）。
+function exportParams() {
+  const q = tableRef.value?.query || {}
+  return { name: q.name, categoryId: q.categoryId, brandId: q.brandId, status: q.status }
+}
 const categoryTree = ref<any[]>([])
 const categoryFlat = ref<{ id: number; label: string }[]>([])
 const brands = ref<any[]>([])
