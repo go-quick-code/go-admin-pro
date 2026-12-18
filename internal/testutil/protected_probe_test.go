@@ -41,9 +41,11 @@ var protectedProbes = []struct {
 	{"message", http.MethodGet, "/message/channel/page"},
 	{"erp", http.MethodGet, "/erp/product/page"},
 	{"pay", http.MethodGet, "/pay/app/page"},
+	// mall（issue #174）：会员域管理端代表端点（GET 分页，各模块最稳选点）。
+	{"mall", http.MethodGet, "/mall/member/page"},
 }
 
-// TestIntegrationProtectedNamespaceRequiresAuth 对 10 个受保护命名空间逐一
+// TestIntegrationProtectedNamespaceRequiresAuth 对 11 个受保护命名空间逐一
 // 断言：先核对探针端点仍在引擎路由表（漂移时给出可读的失败信息），再无
 // token 请求，断言 HTTP 401 + 业务码 401（与 smoke_test 同口径）。
 func TestIntegrationProtectedNamespaceRequiresAuth(t *testing.T) {
