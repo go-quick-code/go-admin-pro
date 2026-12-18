@@ -1,11 +1,14 @@
 package service_test
 
 import (
+	"errors"
+	"math"
 	"strconv"
 	"strings"
 	"testing"
 
 	mallservice "github.com/go-quick-code/go-admin-pro/internal/module/mall/service"
+	"github.com/go-quick-code/go-admin-pro/internal/pkg/money"
 	"github.com/go-quick-code/go-admin-pro/internal/pkg/xerr"
 )
 
@@ -22,6 +25,7 @@ func TestValidatePointPerYuan(t *testing.T) {
 			t.Fatalf("point_per_yuan=%d 应合法: %v", valid, err)
 		}
 	}
+
 	for _, val := range []int{-1, wantMax + 1} {
 		err := mallservice.ValidatePointPerYuan(val)
 		if err == nil {
@@ -35,6 +39,57 @@ func TestValidatePointPerYuan(t *testing.T) {
 			if !strings.Contains(err.Error(), want) {
 				t.Fatalf("文案 %q 应含 %q", err.Error(), want)
 			}
+		}
+	}
+}
+
+// TestOrderPayPoints 支付入账积分计算与溢出哨兵：实付整数元 × 每元积分
+// （分位舍去）；结果超出 signed 32-bit 上限（2147483647）返回可被 errors.Is
+// 识别的哨兵 ErrOrderPayPointsOverflow，并保留 400 业务错误语义。
+func TestOrderPayPoints(t *testing.T) {
+	okCases := []struct {
+		name    string
+		cents   int64
+		perYuan int
+		want    int
+	}{
+		{"默认比例整数元", 3990, 1, 39},
+		{"每元 5 分", 3000, 5, 150},
+		{"不足 1 元舍去", 99, 1, 0},
+		{"比例为 0 不入账", 1000, 0, 0},
+		{"比例为负不入账", 1000, -1, 0},
+		{"上限边界恰好 2147483647", 2147483647 * 100, 1, math.MaxInt32},
+	}
+	for _, tc := range okCases {
+		got, err := mallservice.OrderPayPoints(money.FromCents(tc.cents), tc.perYuan)
+		if err != nil {
+			t.Fatalf("%s: 不应报错: %v", tc.name, err)
+		}
+		if got != tc.want {
+			t.Fatalf("%s: got %d want %d", tc.name, got, tc.want)
+		}
+	}
+
+	overflowCases := []struct {
+		name    string
+		cents   int64
+		perYuan int
+	}{
+		{"超出上限 1 分", 2147483648 * 100, 1},
+		{"比例乘出上限", 2147500 * 100, 1000},
+		{"乘法防 int64 溢出分支", 10_000_000_000 * 100, 1_000_000_000},
+	}
+	for _, tc := range overflowCases {
+		_, err := mallservice.OrderPayPoints(money.FromCents(tc.cents), tc.perYuan)
+		if err == nil {
+			t.Fatalf("%s: 应返回溢出错误", tc.name)
+		}
+		if !errors.Is(err, mallservice.ErrOrderPayPointsOverflow) {
+			t.Fatalf("%s: 应为 ErrOrderPayPointsOverflow 哨兵，实际 %v", tc.name, err)
+		}
+		e, ok := xerr.As(err)
+		if !ok || e.Status != 400 {
+			t.Fatalf("%s: 应保留 400 业务错误语义，实际 %v", tc.name, err)
 		}
 	}
 }

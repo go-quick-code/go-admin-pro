@@ -14,6 +14,7 @@
 package mall_test
 
 import (
+	"math"
 	"net/http"
 	"strings"
 	"sync"
@@ -389,4 +390,48 @@ func memberPointRecordCountFromDB(t *testing.T, env *testutil.IntegrationEnv, us
 		t.Fatalf("直查积分流水数: %v", err)
 	}
 	return count
+}
+
+// TestIntegrationPointAdjustBalanceOverflow 积分手工调整等共用入口按有符号
+// 32 位上限拒绝溢出（issue #189，spec §2）：余额到达 2147483647 后再 +1
+// 返回 409、余额与流水不变；入参本身超出 32 位范围返回 400（范围校验不可
+// 绕过）。
+func TestIntegrationPointAdjustBalanceOverflow(t *testing.T) {
+	env := testutil.NewIntegrationEnv(t)
+	token := env.Login(t, "admin", "123456")
+
+	member := mallCreateMember(t, env, token, map[string]any{"mobile": "13800000901", "nickname": "积分上限"})
+	id := int64(member["id"].(float64))
+
+	// 合法入口直接把余额调整到上限 MaxInt32。
+	status, api := mallAdjustPoint(t, env, token, id, math.MaxInt32, "调整到积分上限")
+	mustOK(t, "调整到积分上限", status, api)
+	if got := mallPointBalance(t, env, token, id); got != math.MaxInt32 {
+		t.Fatalf("余额应为 %d，实际 %d", math.MaxInt32, got)
+	}
+
+	// 余额 +1 溢出：409 拒绝，余额不变、无新流水。
+	status, api = mallAdjustPoint(t, env, token, id, 1, "余额溢出")
+	if status != http.StatusConflict || api.Code != 409 {
+		t.Fatalf("余额溢出应 409，实际 HTTP %d code %d msg %q", status, api.Code, api.Msg)
+	}
+	if !strings.Contains(api.Msg, "2147483647") {
+		t.Fatalf("溢出文案应点名上限 2147483647，实际 %q", api.Msg)
+	}
+	if got := mallPointBalance(t, env, token, id); got != math.MaxInt32 {
+		t.Fatalf("溢出被拒后余额应保持 %d，实际 %d", math.MaxInt32, got)
+	}
+	if n := memberPointRecordCountFromDB(t, env, id); n != 1 {
+		t.Fatalf("溢出被拒后流水应仍为 1 条，实际 %d", n)
+	}
+	assertPointReplay(t, env, token, id, math.MaxInt32)
+
+	// 入参本身超过 32 位上限：400（范围校验不可绕过）。
+	status, api = mallAdjustPoint(t, env, token, id, int(int64(math.MaxInt32)+1), "越界入参")
+	if status != http.StatusBadRequest || api.Code != 400 {
+		t.Fatalf("越界入参应 400，实际 HTTP %d code %d msg %q", status, api.Code, api.Msg)
+	}
+	if got := mallPointBalance(t, env, token, id); got != math.MaxInt32 {
+		t.Fatalf("越界入参被拒后余额应保持 %d，实际 %d", math.MaxInt32, got)
+	}
 }
