@@ -137,7 +137,7 @@ func (s *Service) UpdateProductSPU(ctx context.Context, req *dto.SPUUpdateReq) e
 	if req.Status != nil {
 		fields["status"] = normalized.status
 	}
-	return s.repo.Transaction(ctx, func(tx *mallrepo.Repository) error {
+	err = s.repo.Transaction(ctx, func(tx *mallrepo.Repository) error {
 		if err := tx.UpdateSPUFields(ctx, row.ID, fields); err != nil {
 			return err
 		}
@@ -150,6 +150,13 @@ func (s *Service) UpdateProductSPU(ctx context.Context, req *dto.SPUUpdateReq) e
 		}
 		return tx.CreateSKUs(ctx, skus)
 	})
+	if err != nil {
+		if mallrepo.IsDuplicateEntry(err) {
+			return xerr.Conflict("商品名称已存在：" + normalized.name)
+		}
+		return err
+	}
+	return nil
 }
 
 // UpdateProductSPUStatus 上下架（PUT :id/status）：0 下架 / 1 上架，双向
