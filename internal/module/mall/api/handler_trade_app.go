@@ -244,10 +244,11 @@ func (h *Handler) AppCancelOrder(c *gin.Context) {
 // ---------- 发起支付（内部转 pay，issue #181 T8） ----------
 
 // AppPayOrder 发起支付（POST /mall/app/trade/order/:id/pay）：channelCode
-// 选渠道，mall 端点内部委托转 paySvc（建单幂等复用 + SubmitOrder，见
-// service.AppPayOrder）。wallet 渠道同步成功返回 status=10（订单联动已
-// 支付）；mock 渠道返回 status=0/displayMode=none（等渠道回调）。pay 侧
-// 业务错误（余额不足 409 等）原样透传。
+// 选渠道，mall 端点内部委托转 paySvc（建单幂等复用 + SubmitOrder + mock
+// 渠道自动回调，见 service.AppPayOrder）。wallet 渠道同步成功返回 status=10
+// （订单联动已支付；当前 mall 应用只绑 mock，wallet 发起 409）；mock 渠道
+// 在端点内自动触发模拟回调，完成后同样返回 status=10。pay 侧业务错误
+// （余额不足 409 等）原样透传。
 func (h *Handler) AppPayOrder(c *gin.Context) {
 	memberID, ok := h.appMemberID(c)
 	if !ok {

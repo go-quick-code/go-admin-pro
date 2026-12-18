@@ -13,6 +13,7 @@ import (
 	paymodel "github.com/go-quick-code/go-admin-pro/internal/module/pay/model"
 	payrepo "github.com/go-quick-code/go-admin-pro/internal/module/pay/repository"
 	payservice "github.com/go-quick-code/go-admin-pro/internal/module/pay/service"
+	"github.com/go-quick-code/go-admin-pro/internal/module/pay/service/channel"
 	"github.com/go-quick-code/go-admin-pro/internal/pkg/authn"
 	"github.com/go-quick-code/go-admin-pro/internal/pkg/money"
 	"github.com/go-quick-code/go-admin-pro/internal/pkg/tenant"
@@ -31,9 +32,11 @@ import (
 //     （SO）幂等——同号撞键时 pay 快路径返回原单，mall 不重复建单；挂单
 //     失败订单留待支付，C 端重试发起支付时补建。
 //  2. C 端发起支付（AppPayOrder）：委托主体复用/补建 pay 单后转
-//     paySvc.SubmitOrder，wallet 渠道同步扣款成功即支付成功（联动 handler
-//     同事务置单），mock 渠道停在待支付等回调（集成测试照 pay demo 回调
-//     手法触发）。
+//     paySvc.SubmitOrder；wallet 渠道同步扣款成功即支付成功（联动 handler
+//     同事务置单）；mock 渠道提交后仍在待支付时，端点内以同一委托会员 ctx
+//     调 paySvc.MockNotifyOrder 自动回调（spec §4「mock 渠道自动回调」），
+//     完成后返回最终状态 10。pay 的 /pay/mock/notify 仍在受保护组（系统
+//     JWT），会员令牌进不去。
 //  3. 支付成功联动（HandlePaySuccess，app.go 装配期
 //     paySvc.SetOrderSuccessHandler 注册）：与 pay 订单认领同一事务内置
 //     mall 订单 10 已支付 + pay 四列 + 积分按实付入账（唯一入账入口的事务
@@ -47,7 +50,9 @@ import (
 // pay 单」的反向调用（pay 侧零改动约束下无作废入口）。
 
 // MallPayAppKey 是 mall 挂单应用的 app_key（种子 seedMallPayApp 预置
-// app_key=mall，绑定 mock/wallet）。同一常量两处消费：建单定位应用 +
+// app_key=mall，只绑定 mock；wallet 绑定行预留不落行——run-11 安全审计 C1
+// 止血，根因（pay user_type 三元组改造）待 follow-up，见 spec §7 裁决 9）。
+// 同一常量两处消费：建单定位应用 +
 // 种子写入，改值需两处同步（无独立配置项——MVP 固定应用语义，照
 // payservice.DefaultRechargeAppKey 的缺省口径）。
 const MallPayAppKey = "mall"
@@ -172,7 +177,8 @@ func (s *Service) AppPayOrder(ctx context.Context, memberID, orderID int64, req 
 	}
 	// 发起支付：wallet 渠道同事务扣款成功即支付成功（联动 handler 在同一
 	// pay 事务内置 mall 订单已支付——SubmitOrder 返回即已联动完成）；mock
-	// 渠道停在待支付等回调。
+	// 渠道 SubmitOrder 停在待支付，下方以同一委托会员 ctx 自动触发模拟
+	// 回调（spec §4「mock 渠道自动回调」）。
 	submit, err := s.paySvc.SubmitOrder(payCtx, &paydto.OrderSubmitReq{
 		OrderID:     payOrder.ID,
 		ChannelCode: channelCode,
@@ -180,12 +186,31 @@ func (s *Service) AppPayOrder(ctx context.Context, memberID, orderID int64, req 
 	if err != nil {
 		return nil, err
 	}
+	finalStatus := submit.Status
+	if channelCode == channel.CodeMock && submit.Status == paymodel.OrderStatusPending {
+		// mock 自动回调：委托会员 ctx 与建单/发起同源——pay_order.user_id 即
+		// memberID，MockNotifyOrder 的本人校验（代他人 403）天然通过，租户
+		// 亦由同一 Principal 携带。失败（理论：并发状态变化/数据异常）不吞，
+		// 错误原样透传：SubmitOrder 已独立提交，pay 单/发起留待支付，mall
+		// 订单保持待支付，可重试或由超时关单收口。
+		notified, err := s.paySvc.MockNotifyOrder(payCtx, &paydto.MockNotifyReq{
+			OrderID: payOrder.ID,
+			Result:  "success",
+		})
+		if err != nil {
+			return nil, err
+		}
+		if notified == nil {
+			return nil, xerr.Internal(errors.New("mock 渠道自动回调后未返回支付单"))
+		}
+		finalStatus = notified.Status
+	}
 	return &dto.AppOrderPayResp{
 		PayOrderID:  payOrder.ID,
 		PayOrderNo:  payOrder.No,
 		ExtensionID: submit.ExtensionID,
 		ExtensionNo: submit.ExtensionNo,
-		Status:      submit.Status,
+		Status:      finalStatus,
 		DisplayMode: submit.DisplayMode,
 		Content:     submit.Content,
 	}, nil
