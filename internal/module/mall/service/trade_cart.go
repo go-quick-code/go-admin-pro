@@ -18,9 +18,14 @@ import (
 // 存在性）；加购边界：SKU 必须属于上架 SPU（下架 409）。
 
 // AppAddCart 加购（POST /mall/app/cart）：skuId + count 正整数；同 SKU 合并
-// 数量（upsert 原子递增，UNIQUE 兜底并发）；SKU 必须存在且归属上架 SPU
-// （下架 409「商品已下架」，不存在 404——不泄露存在性）。
+// 数量（事务内锁定既有行检查合并上限后再 upsert 原子递增，UNIQUE 兜底
+// 并发）；SKU 必须存在且归属上架 SPU（下架 409「商品已下架」，不存在 404——
+// 不泄露存在性）。缺租户上下文 fail-closed 401（不落 tenant_id=0 脏数据）。
 func (s *Service) AppAddCart(ctx context.Context, userID int64, req *dto.AppCartAddReq) error {
+	tenantID := mallTenantID(ctx)
+	if tenantID == 0 {
+		return xerr.Unauthorized("")
+	}
 	if err := ValidateOrderItemCount(req.Count); err != nil {
 		return err
 	}
@@ -28,13 +33,23 @@ func (s *Service) AppAddCart(ctx context.Context, userID int64, req *dto.AppCart
 	if err != nil {
 		return err
 	}
-	return s.repo.UpsertCartMerge(ctx, &model.TradeCart{
-		TenantID: mallTenantID(ctx),
-		UserID:   userID,
-		SPUID:    sku.SPUID,
-		SKUID:    sku.ID,
-		Count:    req.Count,
-		Selected: 1,
+	return s.repo.Transaction(ctx, func(tx *mallrepo.Repository) error {
+		existing, err := tx.LockCartByUserSKU(ctx, userID, sku.ID)
+		if err != nil {
+			return err
+		}
+		if existing != nil && existing.Count+req.Count > MaxOrderItemCount {
+			return xerr.Conflict(fmt.Sprintf("购物车数量合并后为 %d，超过上限：期望不超过 %d",
+				existing.Count+req.Count, MaxOrderItemCount))
+		}
+		return tx.UpsertCartMerge(ctx, &model.TradeCart{
+			TenantID: tenantID,
+			UserID:   userID,
+			SPUID:    sku.SPUID,
+			SKUID:    sku.ID,
+			Count:    req.Count,
+			Selected: 1,
+		})
 	})
 }
 

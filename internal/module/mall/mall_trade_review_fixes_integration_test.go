@@ -12,8 +12,12 @@ import (
 	"testing"
 	"time"
 
+	malldto "github.com/go-quick-code/go-admin-pro/internal/module/mall/dto"
 	mallmodel "github.com/go-quick-code/go-admin-pro/internal/module/mall/model"
+	mallrepo "github.com/go-quick-code/go-admin-pro/internal/module/mall/repository"
+	mallservice "github.com/go-quick-code/go-admin-pro/internal/module/mall/service"
 	paymodel "github.com/go-quick-code/go-admin-pro/internal/module/pay/model"
+	"github.com/go-quick-code/go-admin-pro/internal/pkg/xerr"
 	"github.com/go-quick-code/go-admin-pro/internal/testutil"
 )
 
@@ -296,5 +300,65 @@ func TestIntegrationPointConfigUpperBound(t *testing.T) {
 	mustOK(t, "pointPerYuan 回读", status, api)
 	if got := int(parseJSON(t, string(api.Data))["pointPerYuan"].(float64)); got != 1000 {
 		t.Fatalf("回读 pointPerYuan 应为 1000，实际 %d", got)
+	}
+}
+
+// TestIntegrationTradeAddCartMergeCap 加购合并数量超 MaxOrderItemCount(999)
+// 拒绝：999 + 1 → 409 且原行保持 999；500 + 499 = 999 边界允许，再 +1 → 409。
+func TestIntegrationTradeAddCartMergeCap(t *testing.T) {
+	env := testutil.NewIntegrationEnv(t)
+	adminToken := env.Login(t, "admin", "123456")
+	_, skuID := tradeCreateSaleableSPU(t, env, adminToken, "加购上限商品", "2.00", 10)
+	memberID := tradeAdminCreateMember(t, env, adminToken, "13891009006")
+	memberToken := tradeMemberToken(t, env, memberID)
+
+	tradeAddCart(t, env, memberToken, skuID, 999)
+	status, api := env.Request(t, http.MethodPost, "/mall/app/cart", memberToken,
+		map[string]any{"skuId": skuID, "count": 1})
+	if status != http.StatusConflict || !strings.Contains(api.Msg, "1000") ||
+		!strings.Contains(api.Msg, "999") {
+		t.Fatalf("合并后 1000 应 409 且文案点名合并值与上限 999，实际 HTTP %d code %d msg %q",
+			status, api.Code, api.Msg)
+	}
+
+	// 原行数量保持 999。
+	status, api = env.Request(t, http.MethodGet, "/mall/app/cart", memberToken, nil)
+	mustOK(t, "购物车回读", status, api)
+	items := parseJSON(t, string(api.Data))["items"].([]any)
+	if len(items) != 1 || items[0].(map[string]any)["count"] != float64(999) {
+		t.Fatalf("超上限加购后原行应保持 count=999：%s", api.Data)
+	}
+	cartID := int64(items[0].(map[string]any)["id"].(float64))
+
+	// 边界：改为 500 后加 499 = 999 合法；再加 1 → 409。
+	status, api = env.Request(t, http.MethodPut, "/mall/app/cart/"+itoa(cartID)+"/count", memberToken,
+		map[string]any{"count": 500})
+	mustOK(t, "改数量为 500", status, api)
+	tradeAddCart(t, env, memberToken, skuID, 499)
+	status, api = env.Request(t, http.MethodGet, "/mall/app/cart", memberToken, nil)
+	mustOK(t, "购物车边界回读", status, api)
+	items = parseJSON(t, string(api.Data))["items"].([]any)
+	if len(items) != 1 || items[0].(map[string]any)["count"] != float64(999) {
+		t.Fatalf("500+499 应合并为 999：%s", api.Data)
+	}
+	status, api = env.Request(t, http.MethodPost, "/mall/app/cart", memberToken,
+		map[string]any{"skuId": skuID, "count": 1})
+	if status != http.StatusConflict {
+		t.Fatalf("999+1 应 409，实际 HTTP %d code %d msg %q", status, api.Code, api.Msg)
+	}
+}
+
+// TestIntegrationTradeAppAddCartRequiresTenant AppAddCart 缺租户上下文时
+// fail-closed 返回 401（不落 tenant_id=0 脏数据、不触碰 repo）。
+func TestIntegrationTradeAppAddCartRequiresTenant(t *testing.T) {
+	env := testutil.NewIntegrationEnv(t)
+	svc := mallservice.New(mallrepo.New(env.DB))
+	err := svc.AppAddCart(context.Background(), 1, &malldto.AppCartAddReq{SKUID: 1, Count: 1})
+	if err == nil {
+		t.Fatalf("无租户上下文加购应拒绝")
+	}
+	e, ok := xerr.As(err)
+	if !ok || e.Status != http.StatusUnauthorized {
+		t.Fatalf("无租户上下文加购应 401，实际 %v", err)
 	}
 }

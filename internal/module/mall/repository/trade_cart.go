@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 
 	"github.com/go-quick-code/go-admin-pro/internal/module/mall/model"
 	"github.com/go-quick-code/go-admin-pro/internal/pkg/database"
@@ -39,6 +40,24 @@ func (r *Repository) UpsertCartMerge(ctx context.Context, row *model.TradeCart) 
 		row.TenantID, row.UserID, row.SPUID, row.SKUID, row.Count, now, now, user, user,
 		row.Count, now, user,
 	).Error
+}
+
+// LockCartByUserSKU 事务内按 (user_id, sku_id) 锁定既有购物车行（SELECT ...
+// FOR UPDATE）：加购合并前在行锁内检查 count 上限（MaxOrderItemCount），
+// 避免并发加购合并越过上界。行不存在返回 (nil, nil)（首购走 UpsertCartMerge
+// 原子插入，唯一键兜底并发首购）。租户条件由租户插件自动追加。
+func (r *Repository) LockCartByUserSKU(ctx context.Context, userID, skuID int64) (*model.TradeCart, error) {
+	var row model.TradeCart
+	err := r.db.WithContext(ctx).
+		Clauses(clause.Locking{Strength: "UPDATE"}).
+		First(&row, "user_id = ? AND sku_id = ?", userID, skuID).Error
+	if err != nil {
+		if notFound(err) == nil {
+			return nil, nil
+		}
+		return nil, err
+	}
+	return &row, nil
 }
 
 // FindCartByID 按 ID 查购物车行（租户插件隔离；user_id 谓词由 service 层附加）。
