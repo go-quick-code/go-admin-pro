@@ -13,6 +13,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"reflect"
+	"sort"
 	"strings"
 	"sync"
 	"testing"
@@ -394,5 +396,81 @@ func TestIntegrationAppAddressConcurrentDeleteAndSetDefault(t *testing.T) {
 	if defaults != 1 || defaultID != id3 {
 		t.Fatalf("并发删默认+设默认后应恰 1 条默认且为 id=%d，实际默认 %d 条 id=%d（id2=%d）：%v",
 			id3, defaults, defaultID, id2, list)
+	}
+}
+
+// appAddressViewKeys 是 C 端地址视图的完整字段集（规格 §5.2：id/
+// receiverName/receiverMobile/province/city/district/detail/isDefault）。
+var appAddressViewKeys = []string{
+	"id", "receiverName", "receiverMobile", "province", "city", "district", "detail", "isDefault",
+}
+
+// assertAppAddressViewKeys 断言地址视图字段集恰好为 8 个，不含
+// tenantId/userId/审计字段/软删字段等任何内部字段。
+func assertAppAddressViewKeys(t *testing.T, phase string, row map[string]any) {
+	t.Helper()
+	got := make([]string, 0, len(row))
+	for k := range row {
+		got = append(got, k)
+	}
+	sort.Strings(got)
+	want := append([]string(nil), appAddressViewKeys...)
+	sort.Strings(want)
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("%s 地址视图字段应为 %v，实际 %v（完整响应：%v）", phase, want, got, row)
+	}
+	for _, forbidden := range []string{"tenantId", "userId", "createTime", "updateTime", "creator", "updater", "deletedAt"} {
+		if _, ok := row[forbidden]; ok {
+			t.Fatalf("%s 地址视图不得包含 %q：%v", phase, forbidden, row)
+		}
+	}
+}
+
+// TestIntegrationAppAddressViewNarrowed C 端地址列表与新增仅返回地址视图
+// 字段（规格 §5.2）：字段集恰为 id/receiverName/receiverMobile/province/city/
+// district/detail/isDefault，不含 tenantId/userId/审计/软删字段；列表与新增
+// 响应一致，且与结算页默认地址视图字段值一致。
+func TestIntegrationAppAddressViewNarrowed(t *testing.T) {
+	env := testutil.NewIntegrationEnv(t)
+	adminToken := env.Login(t, "admin", "123456")
+	token := appRegisterOK(t, env, "13890001028")
+
+	// 新增响应：地址视图收窄。
+	status, api := env.Request(t, http.MethodPost, "/mall/app/address", token, appAddrBody("view", 1))
+	if status != http.StatusOK || api.Code != 0 {
+		t.Fatalf("新增地址：HTTP %d code %d msg %q", status, api.Code, api.Msg)
+	}
+	created := parseJSON(t, string(api.Data))
+	assertAppAddressViewKeys(t, "新增", created)
+	if created["receiverName"] != "收件人-view" || created["receiverMobile"] != "13800001111" ||
+		created["province"] != "浙江省" || created["city"] != "杭州市" ||
+		created["district"] != "西湖区" || created["detail"] != "文一西路 view 号" ||
+		created["isDefault"] != float64(1) || created["id"] == nil || created["id"].(float64) <= 0 {
+		t.Fatalf("新增地址视图字段值不符：%v", created)
+	}
+
+	// 列表响应：同样的地址视图；仅一条，与新增响应字段值一致。
+	list := appAddressList(t, env, token)
+	if len(list) != 1 {
+		t.Fatalf("地址列表应 1 条，实际 %d 条：%v", len(list), list)
+	}
+	assertAppAddressViewKeys(t, "列表", list[0])
+	if !reflect.DeepEqual(list[0], created) {
+		t.Fatalf("列表与新增地址视图应一致：\n列表=%v\n新增=%v", list[0], created)
+	}
+
+	// 结算页默认地址视图：字段集与字段值应与地址列表一致（同源视图）。
+	_, skuID := tradeCreateSaleableSPU(t, env, adminToken, "地址视图商品", "1.00", 5)
+	tradeAddCart(t, env, token, skuID, 1)
+	status, api = env.Request(t, http.MethodGet, "/mall/app/trade/settlement", token, nil)
+	mustOK(t, "结算试算", status, api)
+	settle := parseJSON(t, string(api.Data))
+	settleAddr, ok := settle["address"].(map[string]any)
+	if !ok || settleAddr == nil {
+		t.Fatalf("结算试算应带默认地址：%s", api.Data)
+	}
+	assertAppAddressViewKeys(t, "结算", settleAddr)
+	if !reflect.DeepEqual(list[0], settleAddr) {
+		t.Fatalf("地址列表视图应与结算页地址视图一致：\n列表=%v\n结算=%v", list[0], settleAddr)
 	}
 }

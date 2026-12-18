@@ -24,6 +24,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"strings"
 	"sync"
@@ -806,5 +807,142 @@ func TestIntegrationTradeOwnershipMatrix(t *testing.T) {
 	mustOK(t, "A 购物车清空回读", status, api)
 	if items := parseJSON(t, string(api.Data))["items"].([]any); len(items) != 0 {
 		t.Fatalf("重复 ID 删除后购物车应为空：%s", api.Data)
+	}
+}
+
+// tradeRawCancelRequest 以原始请求体调用 C 端取消端点（不经过
+// env.Request 的 map 编码，用于空请求体/非法 JSON/超大请求体边界）。
+func tradeRawCancelRequest(t *testing.T, env *testutil.IntegrationEnv, token string, orderID int64, body string, hasBody bool) (int, testutil.APIResponse) {
+	t.Helper()
+	var reader io.Reader
+	if hasBody {
+		reader = strings.NewReader(body)
+	}
+	req, err := http.NewRequest(http.MethodPost, env.APIPrefixURL("/mall/app/trade/order/"+itoa(orderID)+"/cancel"), reader)
+	if err != nil {
+		t.Fatalf("构造取消请求: %v", err)
+	}
+	if hasBody {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	resp, err := env.Server.Client().Do(req)
+	if err != nil {
+		t.Fatalf("发起取消请求: %v", err)
+	}
+	defer resp.Body.Close()
+	var api testutil.APIResponse
+	if err := json.NewDecoder(resp.Body).Decode(&api); err != nil {
+		t.Fatalf("解析取消响应: %v", err)
+	}
+	return resp.StatusCode, api
+}
+
+// TestIntegrationTradeCancelEmptyAndInvalidBody C 端取消待支付订单的请求体
+// 边界（规格 §5.3）：无请求体（EOF）与空请求体视为未提供 reason、取消照常
+// 执行；非法 JSON、超长 reason、超大请求体一律 400 且订单/库存不变；带合法
+// reason 仍正常落列。
+func TestIntegrationTradeCancelEmptyAndInvalidBody(t *testing.T) {
+	env := testutil.NewIntegrationEnv(t)
+	adminToken := env.Login(t, "admin", "123456")
+	spuID, skuID := tradeCreateSaleableSPU(t, env, adminToken, "取消请求体边界商品", "2.00", 20)
+
+	status, api := env.Request(t, http.MethodPost, "/mall/app/auth/register", "", map[string]any{
+		"mobile": "13895007001", "password": "secret77",
+	})
+	mustOK(t, "注册会员", status, api)
+	memberToken, member := appAuth(t, api)
+	memberID := int64(member["id"].(float64))
+	addressID := tradeInsertAddress(t, env, memberID, "取消边界用户")
+
+	newOrder := func() int64 {
+		tradeAddCart(t, env, memberToken, skuID, 1)
+		order := tradeCreateOrder(t, env, memberToken, addressID, "")
+		return int64(order["id"].(float64))
+	}
+	orderDetail := func(id int64) map[string]any {
+		status, api := env.Request(t, http.MethodGet, "/mall/app/trade/order/"+itoa(id), memberToken, nil)
+		mustOK(t, "订单详情 "+itoa(id), status, api)
+		return parseJSON(t, string(api.Data))
+	}
+
+	// 无请求体（EOF）：取消成功，状态 30、无 reason、库存回补。
+	orderNoBody := newOrder()
+	status, api = tradeRawCancelRequest(t, env, memberToken, orderNoBody, "", false)
+	mustOK(t, "空请求体取消", status, api)
+	detail := orderDetail(orderNoBody)
+	if detail["status"] != float64(mallmodel.TradeOrderStatusCanceled) || detail["cancelReason"] != "" {
+		t.Fatalf("空请求体取消后状态/原因不符：%v", detail)
+	}
+	if ct, ok := detail["cancelTime"].(string); !ok || ct == "" {
+		t.Fatalf("空请求体取消应落取消时间：%v", detail)
+	}
+	if got := tradeSKUStock(t, env, adminToken, spuID); got != 20 {
+		t.Fatalf("空请求体取消应回补库存到 20，实际 %d", got)
+	}
+
+	// 空请求体但带 JSON Content-Type：同样视为未提供 reason。
+	orderEmpty := newOrder()
+	status, api = tradeRawCancelRequest(t, env, memberToken, orderEmpty, "", true)
+	mustOK(t, "空 JSON 请求体取消", status, api)
+	detail = orderDetail(orderEmpty)
+	if detail["status"] != float64(mallmodel.TradeOrderStatusCanceled) || detail["cancelReason"] != "" {
+		t.Fatalf("空 JSON 请求体取消后状态/原因不符：%v", detail)
+	}
+
+	// 非法 JSON：400，订单仍待支付，库存不回补。
+	orderBadJSON := newOrder()
+	status, api = tradeRawCancelRequest(t, env, memberToken, orderBadJSON, `{"reason":`, true)
+	if status != http.StatusBadRequest || api.Code != 400 {
+		t.Fatalf("非法 JSON 取消应 400，实际 HTTP %d code %d msg %q", status, api.Code, api.Msg)
+	}
+	detail = orderDetail(orderBadJSON)
+	if detail["status"] != float64(mallmodel.TradeOrderStatusPending) || detail["cancelTime"] != nil {
+		t.Fatalf("非法 JSON 取消不应改订单：%v", detail)
+	}
+	if got := tradeSKUStock(t, env, adminToken, spuID); got != 19 {
+		t.Fatalf("非法 JSON 取消不应回补库存，应仍 19，实际 %d", got)
+	}
+
+	// reason 超长（201 字）：400，订单/库存不变。
+	orderLongReason := newOrder()
+	longBody := `{"reason":"` + strings.Repeat("不", 201) + `"}`
+	status, api = tradeRawCancelRequest(t, env, memberToken, orderLongReason, longBody, true)
+	if status != http.StatusBadRequest || api.Code != 400 {
+		t.Fatalf("超长 reason 取消应 400，实际 HTTP %d code %d msg %q", status, api.Code, api.Msg)
+	}
+	detail = orderDetail(orderLongReason)
+	if detail["status"] != float64(mallmodel.TradeOrderStatusPending) || detail["cancelTime"] != nil {
+		t.Fatalf("超长 reason 取消不应改订单：%v", detail)
+	}
+	if got := tradeSKUStock(t, env, adminToken, spuID); got != 18 {
+		t.Fatalf("超长 reason 取消不应回补库存，应仍 18，实际 %d", got)
+	}
+
+	// 超大请求体（带合法小 reason 的超长填充字段）：仍 400，订单/库存不变。
+	orderHugeBody := newOrder()
+	hugeBody := `{"padding":"` + strings.Repeat("a", 16*1024) + `","reason":"ok"}`
+	status, api = tradeRawCancelRequest(t, env, memberToken, orderHugeBody, hugeBody, true)
+	if status != http.StatusBadRequest || api.Code != 400 {
+		t.Fatalf("超大请求体取消应 400，实际 HTTP %d code %d msg %q", status, api.Code, api.Msg)
+	}
+	detail = orderDetail(orderHugeBody)
+	if detail["status"] != float64(mallmodel.TradeOrderStatusPending) || detail["cancelTime"] != nil {
+		t.Fatalf("超大请求体取消不应改订单：%v", detail)
+	}
+	if got := tradeSKUStock(t, env, adminToken, spuID); got != 17 {
+		t.Fatalf("超大请求体取消不应回补库存，应仍 17，实际 %d", got)
+	}
+
+	// 带合法 reason：取消成功并落 cancel_reason，库存回补。
+	orderWithReason := newOrder()
+	status, api = tradeRawCancelRequest(t, env, memberToken, orderWithReason, `{"reason":"不想要了"}`, true)
+	mustOK(t, "带 reason 取消", status, api)
+	detail = orderDetail(orderWithReason)
+	if detail["status"] != float64(mallmodel.TradeOrderStatusCanceled) || detail["cancelReason"] != "不想要了" {
+		t.Fatalf("带 reason 取消后状态/原因不符：%v", detail)
+	}
+	if got := tradeSKUStock(t, env, adminToken, spuID); got != 17 {
+		t.Fatalf("带 reason 取消应回补库存到 17，实际 %d", got)
 	}
 }

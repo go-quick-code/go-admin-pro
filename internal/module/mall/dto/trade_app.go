@@ -169,7 +169,7 @@ type AppOrderResp struct {
 }
 
 // AppCancelOrderReq 取消订单（POST /mall/app/trade/order/:id/cancel）：原因
-// 选填 ≤200 字。
+// 选填 ≤200 字；整个请求体可省略（空体视为未提供 reason）。
 type AppCancelOrderReq struct {
 	Reason string `json:"reason" binding:"max=200"`
 }
