@@ -1,6 +1,8 @@
 package service
 
 import (
+	"errors"
+
 	"github.com/go-quick-code/go-admin-pro/internal/module/mall/model"
 	"github.com/go-quick-code/go-admin-pro/internal/pkg/money"
 	"github.com/go-quick-code/go-admin-pro/internal/pkg/xerr"
@@ -73,10 +75,11 @@ type OrderItemLine struct {
 	Count int
 }
 
-// OrderItemSubtotal 订单项小计：subtotal = price × count（Money 分值整数乘，
-// 无浮点；count 已过 ValidateOrderItemCount 正整数校验）。
-func OrderItemSubtotal(price money.Money, count int) money.Money {
-	return money.FromCents(price.Cents() * int64(count))
+// OrderItemSubtotal 订单项小计：subtotal = price × count（走 money.Money.Mul，
+// 128 位中间量防溢出 + decimal(12,2) 范围校验，ADR 0007；count 已过
+// ValidateOrderItemCount 正整数校验）。越出范围返回 money.ErrOutOfRange。
+func OrderItemSubtotal(price money.Money, count int) (money.Money, error) {
+	return price.Mul(int64(count))
 }
 
 // OrderAmounts 是订单金额三列的试算结果（落库与结算页展示共用同一口径）。
@@ -92,22 +95,43 @@ type OrderAmounts struct {
 // 金额不采纳）：item_money = Σ subtotal；pay_money = item_money −
 // discount_money + postage；total_quantity = Σ count。MVP 的 discount/postage
 // 恒 0（spec §7 裁决 8）由调用方传零值落列，公式一般性不随票翻工。
-func ComputeOrderAmount(items []OrderItemLine, discount, postage money.Money) OrderAmounts {
-	var (
-		totalQty  int
-		itemCents int64
-	)
+// 全程走 Money.Mul/Add/Sub：任一步越出 decimal(12,2) 返回 ErrOutOfRange。
+func ComputeOrderAmount(items []OrderItemLine, discount, postage money.Money) (OrderAmounts, error) {
+	var totalQty int
+	itemMoney := money.FromCents(0)
 	for _, it := range items {
 		totalQty += it.Count
-		itemCents += OrderItemSubtotal(it.Price, it.Count).Cents()
+		subtotal, err := OrderItemSubtotal(it.Price, it.Count)
+		if err != nil {
+			return OrderAmounts{}, err
+		}
+		itemMoney, err = itemMoney.Add(subtotal)
+		if err != nil {
+			return OrderAmounts{}, err
+		}
 	}
-	itemMoney := money.FromCents(itemCents)
-	payCents := itemCents - discount.Cents() + postage.Cents()
+	payMoney, err := itemMoney.Sub(discount)
+	if err != nil {
+		return OrderAmounts{}, err
+	}
+	payMoney, err = payMoney.Add(postage)
+	if err != nil {
+		return OrderAmounts{}, err
+	}
 	return OrderAmounts{
 		TotalQuantity: totalQty,
 		ItemMoney:     itemMoney,
 		DiscountMoney: discount,
 		Postage:       postage,
-		PayMoney:      money.FromCents(payCents),
+		PayMoney:      payMoney,
+	}, nil
+}
+
+// orderAmountError 把金额试算的 ErrOutOfRange 翻译为 400 中文文案（ADR 0007
+// 范围保护；CODING_STANDARDS 文案说清越界字段与期望上限，不暴露内部实现）。
+func orderAmountError(err error) error {
+	if errors.Is(err, money.ErrOutOfRange) {
+		return xerr.BadRequest("订单金额超出上限：单价 × 数量或合计金额不得超过 9999999999.99")
 	}
+	return err
 }

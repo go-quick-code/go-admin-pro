@@ -35,12 +35,12 @@ func (s *Service) AppSettlementPreview(ctx context.Context, userID int64) (*dto.
 	if err != nil {
 		return nil, err
 	}
-	return s.settlementResp(ctx, userID, lines), nil
+	return s.settlementResp(ctx, userID, lines)
 }
 
 // settlementResp 组装试算响应（试算与下单前核对共用）：金额三列服务端定
 // （discount/postage 恒 0，spec §7 裁决 8）+ 默认地址（is_default=1，缺省 null）。
-func (s *Service) settlementResp(ctx context.Context, userID int64, lines []settlementLine) *dto.AppSettlementResp {
+func (s *Service) settlementResp(ctx context.Context, userID int64, lines []settlementLine) (*dto.AppSettlementResp, error) {
 	amountLines := make([]OrderItemLine, 0, len(lines))
 	items := make([]dto.AppSettlementItem, 0, len(lines))
 	for _, l := range lines {
@@ -56,7 +56,10 @@ func (s *Service) settlementResp(ctx context.Context, userID int64, lines []sett
 			Subtotal:   l.Subtotal,
 		})
 	}
-	amounts := ComputeOrderAmount(amountLines, money.FromCents(0), money.FromCents(0))
+	amounts, err := ComputeOrderAmount(amountLines, money.FromCents(0), money.FromCents(0))
+	if err != nil {
+		return nil, orderAmountError(err)
+	}
 	return &dto.AppSettlementResp{
 		Items:         items,
 		Address:       s.defaultAddress(ctx, userID),
@@ -65,7 +68,7 @@ func (s *Service) settlementResp(ctx context.Context, userID int64, lines []sett
 		DiscountMoney: amounts.DiscountMoney,
 		Postage:       amounts.Postage,
 		PayMoney:      amounts.PayMoney,
-	}
+	}, nil
 }
 
 // defaultAddress 读默认收货地址（is_default=1，无则 null——试算不因缺地址
@@ -105,10 +108,11 @@ func appAddressFrom(row *model.MemberAddress) *dto.AppAddress {
 //  2. 读选中购物车项 + 商品现值对账（空 400 / 信息变更或下架 409）；
 //  3. mall_sequence 事务内发放 SO 单号（先取序列行锁、再写业务行——
 //     internal/pkg/sequence 锁序约定）；
-//  4. 逐 SKU 行锁扣减库存（条件 UPDATE，0 行 → 409 库存不足）；
-//  5. 订单 + 订单项落库（成交快照：spu_name/sku_pic/properties/price 现值；
+//  4. 金额三列试算（服务端定；金额越界 400，在扣库存前拒绝）；
+//  5. 逐 SKU 行锁扣减库存（条件 UPDATE，0 行 → 409 库存不足）；
+//  6. 订单 + 订单项落库（成交快照：spu_name/sku_pic/properties/price 现值；
 //     金额三列服务端定；收货快照取自地址）；
-//  6. 清掉已结算的购物车选中项。
+//  7. 清掉已结算的购物车选中项。
 //
 // 事务提交后「下单即建支付单」（issue #181，T8，主会话裁决为不同事务）：
 // paySvc.CreateOrder 独立事务挂单（merchant_order_id = SO 号幂等）并把
@@ -158,10 +162,17 @@ func (s *Service) createOrderTx(ctx context.Context, tx *mallrepo.Repository, te
 	if err != nil {
 		return nil, err
 	}
-	// 4) 逐 SKU 行锁扣减库存（0 行 → 409；SKU 现值已在对账时读得）。
+	// 4) 金额三列（服务端定）：越界在扣减库存前拒绝 400。
 	amountLines := make([]OrderItemLine, 0, len(lines))
 	for _, l := range lines {
 		amountLines = append(amountLines, OrderItemLine{Price: l.Price, Count: l.Count})
+	}
+	amounts, err := ComputeOrderAmount(amountLines, money.FromCents(0), money.FromCents(0))
+	if err != nil {
+		return nil, orderAmountError(err)
+	}
+	// 5) 逐 SKU 行锁扣减库存（0 行 → 409；SKU 现值已在对账时读得）。
+	for _, l := range lines {
 		rows, err := tx.DeductSKUStock(ctx, tenantID, l.SKUID, l.Count)
 		if err != nil {
 			return nil, err
@@ -170,8 +181,7 @@ func (s *Service) createOrderTx(ctx context.Context, tx *mallrepo.Repository, te
 			return nil, xerr.Conflict("库存不足：" + l.SPUName)
 		}
 	}
-	// 5) 金额三列（服务端定）+ 订单/订单项落库（成交快照）。
-	amounts := ComputeOrderAmount(amountLines, money.FromCents(0), money.FromCents(0))
+	// 6) 订单/订单项落库（成交快照）。
 	order := &model.TradeOrder{
 		TenantID:       tenantID,
 		No:             no,
@@ -211,7 +221,7 @@ func (s *Service) createOrderTx(ctx context.Context, tx *mallrepo.Repository, te
 	if err := tx.CreateOrderItems(ctx, items); err != nil {
 		return nil, err
 	}
-	// 6) 清掉已结算的购物车选中项（与订单落库同事务）。
+	// 7) 清掉已结算的购物车选中项（与订单落库同事务）。
 	if err := tx.DeleteSelectedCarts(ctx, userID); err != nil {
 		return nil, err
 	}

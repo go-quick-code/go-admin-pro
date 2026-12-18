@@ -1,6 +1,7 @@
 package service_test
 
 import (
+	"errors"
 	"strings"
 	"testing"
 
@@ -122,29 +123,49 @@ func TestTradeValidateOrderItemCount(t *testing.T) {
 	}
 }
 
-// TestTradeOrderItemSubtotal 订单项小计：subtotal = price × count（Money 分
-// 值整数乘，无浮点）。
+// TestTradeOrderItemSubtotal 订单项小计：subtotal = price × count（Money.Mul
+// 分值乘法，无浮点；越出 decimal(12,2) 返回 ErrOutOfRange）。
 func TestTradeOrderItemSubtotal(t *testing.T) {
 	price := money.FromCents(12345) // 123.45
-	if got := mallservice.OrderItemSubtotal(price, 3); got.Cents() != 12345*3 {
+	got, err := mallservice.OrderItemSubtotal(price, 3)
+	if err != nil {
+		t.Fatalf("123.45×3 不应报错: %v", err)
+	}
+	if got.Cents() != 12345*3 {
 		t.Fatalf("subtotal = 123.45×3 应为 370.35，实际 %s", got.String())
 	}
-	if got := mallservice.OrderItemSubtotal(price, 1); got.Cents() != 12345 {
-		t.Fatalf("count=1 小计应等于单价")
+	got, err = mallservice.OrderItemSubtotal(price, 1)
+	if err != nil || got.Cents() != 12345 {
+		t.Fatalf("count=1 小计应等于单价，实际 %s err=%v", got.String(), err)
+	}
+
+	// 范围保护（ADR 0007）：单价 9,999,999,999.99 × 2 越出上限。
+	maxPrice, err := money.ParseMoney("9999999999.99")
+	if err != nil {
+		t.Fatalf("解析上限价: %v", err)
+	}
+	if _, err := mallservice.OrderItemSubtotal(maxPrice, 1); err != nil {
+		t.Fatalf("上限价 × 1 应合法: %v", err)
+	}
+	if _, err := mallservice.OrderItemSubtotal(maxPrice, 2); !errors.Is(err, money.ErrOutOfRange) {
+		t.Fatalf("上限价 × 2 应返回 money.ErrOutOfRange，实际 %v", err)
 	}
 }
 
 // TestTradeComputeOrderAmount 金额三列试算（spec §3.4 金额不变量）：
 // item_money = Σ subtotal；pay_money = item_money − discount_money + postage；
 // total_quantity = Σ count。MVP 的 discount/postage 恒 0 落列（服务端定，
-// 客户端金额不采纳）。
+// 客户端金额不采纳）；金额运算均走 money.Add/Sub，越界返回 ErrOutOfRange。
 func TestTradeComputeOrderAmount(t *testing.T) {
 	items := []mallservice.OrderItemLine{
 		{Price: money.FromCents(10000), Count: 2}, // 100.00 × 2 = 200.00
 		{Price: money.FromCents(333), Count: 3},   // 3.33 × 3 = 9.99
 	}
 	// 无优惠无邮费（MVP 口径）：pay_money = item_money。
-	amounts := mallservice.ComputeOrderAmount(items, money.FromCents(0), money.FromCents(0))
+	amounts, err := mallservice.ComputeOrderAmount(items, money.FromCents(0), money.FromCents(0))
+	if err != nil {
+		t.Fatalf("金额试算不应报错: %v", err)
+	}
 	if amounts.ItemMoney.Cents() != 20000+999 {
 		t.Fatalf("item_money 应为 Σ subtotal = 209.99，实际 %s", amounts.ItemMoney.String())
 	}
@@ -160,14 +181,39 @@ func TestTradeComputeOrderAmount(t *testing.T) {
 	}
 
 	// 公式一般性（后续票优惠/邮费启用时不变式不翻工）：pay = item − discount + postage。
-	withFee := mallservice.ComputeOrderAmount(items, money.FromCents(500), money.FromCents(1200))
+	withFee, err := mallservice.ComputeOrderAmount(items, money.FromCents(500), money.FromCents(1200))
+	if err != nil {
+		t.Fatalf("带优惠邮费试算不应报错: %v", err)
+	}
 	if withFee.PayMoney.Cents() != 20999-500+1200 {
 		t.Fatalf("pay_money = item − discount + postage 公式不符，实际 %s", withFee.PayMoney.String())
 	}
 
 	// 空明细：金额全零（调用方先拦「无结算项」，纯函数不 panic）。
-	empty := mallservice.ComputeOrderAmount(nil, money.FromCents(0), money.FromCents(0))
+	empty, err := mallservice.ComputeOrderAmount(nil, money.FromCents(0), money.FromCents(0))
+	if err != nil {
+		t.Fatalf("空明细不应报错: %v", err)
+	}
 	if empty.ItemMoney.Cents() != 0 || empty.PayMoney.Cents() != 0 || empty.TotalQuantity != 0 {
 		t.Fatalf("空明细应零金额，实际 %+v", empty)
+	}
+
+	// 范围保护：明细合计越界 / item + postage 越界均返回 ErrOutOfRange。
+	maxPrice, err := money.ParseMoney("9999999999.99")
+	if err != nil {
+		t.Fatalf("解析上限价: %v", err)
+	}
+	sumOverflow := []mallservice.OrderItemLine{
+		{Price: maxPrice, Count: 1},
+		{Price: money.FromCents(1), Count: 1}, // +0.01
+	}
+	if _, err := mallservice.ComputeOrderAmount(sumOverflow, money.FromCents(0), money.FromCents(0)); !errors.Is(err, money.ErrOutOfRange) {
+		t.Fatalf("明细合计越界应返回 ErrOutOfRange，实际 %v", err)
+	}
+	if _, err := mallservice.ComputeOrderAmount(
+		[]mallservice.OrderItemLine{{Price: maxPrice, Count: 1}},
+		money.FromCents(0), money.FromCents(1),
+	); !errors.Is(err, money.ErrOutOfRange) {
+		t.Fatalf("item + postage 越界应返回 ErrOutOfRange，实际 %v", err)
 	}
 }

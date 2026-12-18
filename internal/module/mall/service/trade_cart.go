@@ -142,7 +142,11 @@ func (s *Service) AppListCart(ctx context.Context, userID int64) (*dto.AppCartLi
 			item.SKUPicURL = sku.PicURL
 			item.Price = sku.Price
 			item.Stock = sku.Stock
-			item.Subtotal = OrderItemSubtotal(sku.Price, row.Count)
+			subtotal, err := OrderItemSubtotal(sku.Price, row.Count)
+			if err != nil {
+				return nil, orderAmountError(err)
+			}
+			item.Subtotal = subtotal
 		}
 		if spu != nil {
 			item.SPUName = spu.Name
@@ -159,7 +163,10 @@ func (s *Service) AppListCart(ctx context.Context, userID int64) (*dto.AppCartLi
 		}
 		items = append(items, item)
 	}
-	amounts := ComputeOrderAmount(selectedLines, money.FromCents(0), money.FromCents(0))
+	amounts, err := ComputeOrderAmount(selectedLines, money.FromCents(0), money.FromCents(0))
+	if err != nil {
+		return nil, orderAmountError(err)
+	}
 	return &dto.AppCartListResp{
 		Items: items,
 		Summary: dto.AppCartSummary{
@@ -254,6 +261,10 @@ func (s *Service) loadSettlementLinesIn(ctx context.Context, r *mallrepo.Reposit
 		if pic == "" {
 			pic = spu.PicURL
 		}
+		subtotal, err := OrderItemSubtotal(sku.Price, c.Count)
+		if err != nil {
+			return nil, orderAmountError(err)
+		}
 		lines = append(lines, settlementLine{
 			CartID:   c.ID,
 			SKUID:    sku.ID,
@@ -263,7 +274,7 @@ func (s *Service) loadSettlementLinesIn(ctx context.Context, r *mallrepo.Reposit
 			Props:    sku.Properties,
 			Price:    sku.Price,
 			Count:    c.Count,
-			Subtotal: OrderItemSubtotal(sku.Price, c.Count),
+			Subtotal: subtotal,
 		})
 	}
 	return lines, nil
