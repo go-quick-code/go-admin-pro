@@ -120,7 +120,12 @@ func seedMallDemo(db *gorm.DB) error {
 		return nil
 	}
 
-	err = tenant.Skip(db).Transaction(func(tx *gorm.DB) error {
+	// 注意：不能写 tenant.Skip(db).Transaction——GORM 会把 ignore 标记随
+	// Statement.Settings 克隆进事务内全部派生句柄，使回调里经 mallSvc/paySvc
+	// 执行的所有查询失去租户隔离（Read/Write 都不再追加 tenant_id 条件）。
+	// 这里用普通事务：服务调用靠 ctx 携带的演示租户走租户插件，只有系统级
+	// 查询（admin 账号、等级兜底）显式 tenant.Skip(tx)。
+	err = db.Transaction(func(tx *gorm.DB) error {
 		// 演示主体：内置管理员（基础种子保证存在，缺失报错不补建——同 pay_demo）。
 		var admin sysmodel.User
 		if err := tenant.Skip(tx).
@@ -425,28 +430,56 @@ func mallDemoSkipReason(db *gorm.DB) (string, error) {
 	return "", nil
 }
 
-// mallDemoEnsureLevel 返回演示会员挂靠的「普通会员」等级 ID：优先取基础种子
-// 行（seedMemberLevel，name=普通会员）；被管理员改名/停用时退取租户内最低
-// level 的在册行；表彻底为空时兜底补建一行（自动 ID，不占固定段）——
-// CreateMember 的等级存在性校验需要行真实存在。
+// mallDemoEnsureLevel 返回演示会员挂靠的等级 ID：优先取基础种子行
+// （seedMemberLevel，name=普通会员且启用）；被管理员改名/停用时退取租户内
+// 最低 level 的启用行，再退取任一未删行（含停用——CreateMember 只校验等级
+// 存在）；表内没有未删行时按 Unscoped 占用情况（级别值/名称唯一键含软删
+// 占位）挑不冲突的取值补建一行——不能硬编码「普通会员」/1：改名/停用/软删
+// 后的旧行仍占着 (tenant_id, level) 或 (tenant_id, name) 唯一键，硬编码补建
+// 会撞键令 GAP_SEED_DEMO=true 启动失败。
 func mallDemoEnsureLevel(tx *gorm.DB) (int64, error) {
 	var level mallmodel.MemberLevel
 	err := tenant.Skip(tx).
-		Where("tenant_id = ? AND name = ?", mallDemoTenantID, "普通会员").
+		Where("tenant_id = ? AND name = ? AND status = ?", mallDemoTenantID, "普通会员", mallmodel.StatusEnable).
 		Order("id ASC").First(&level).Error
 	if errors.Is(err, gorm.ErrRecordNotFound) {
 		err = tenant.Skip(tx).
 			Where("tenant_id = ? AND status = ?", mallDemoTenantID, mallmodel.StatusEnable).
 			Order("`level` ASC, id ASC").First(&level).Error
 	}
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		err = tenant.Skip(tx).
+			Where("tenant_id = ?", mallDemoTenantID).
+			Order("`level` ASC, id ASC").First(&level).Error
+	}
 	switch {
 	case err == nil:
 		return level.ID, nil
 	case errors.Is(err, gorm.ErrRecordNotFound):
+		var occupied []mallmodel.MemberLevel
+		if err := tenant.Skip(tx).Unscoped().
+			Where("tenant_id = ?", mallDemoTenantID).
+			Find(&occupied).Error; err != nil {
+			return 0, fmt.Errorf("mall 演示兜底等级占用检查: %w", err)
+		}
+		takenLevel := make(map[int]bool, len(occupied))
+		takenName := make(map[string]bool, len(occupied))
+		for _, row := range occupied {
+			takenLevel[row.Level] = true
+			takenName[row.Name] = true
+		}
+		levelValue := 1
+		for takenLevel[levelValue] {
+			levelValue++
+		}
+		name := "普通会员"
+		if takenName[name] {
+			name = fmt.Sprintf("普通会员（演示 %d）", levelValue)
+		}
 		row := &mallmodel.MemberLevel{
 			TenantID:   mallDemoTenantID,
-			Name:       "普通会员",
-			Level:      1,
+			Name:       name,
+			Level:      levelValue,
 			Experience: 0,
 			Status:     mallmodel.StatusEnable,
 			Remark:     "mall 演示数据兜底等级（基础种子等级行缺失时补建）",

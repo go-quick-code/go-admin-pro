@@ -305,7 +305,7 @@ const defaultForm = { specType: 0 }
 
 const api = {
   page: pageProductSPUs,
-  detail: getProductSPU,
+  detail: loadSPUForEdit,
   create: createProductSPU,
   update: updateProductSPU,
   remove: deleteProductSPU,
@@ -343,7 +343,26 @@ function markFirst(form: any, row: any) {
 // ---------- 规格下拉：属性清单全量 + 属性值按需懒加载（缓存） ----------
 async function ensureValues(propertyId: number) {
   if (!propertyId || valueCache.value[propertyId]) return
-  valueCache.value[propertyId] = (await listPropertyValues(propertyId)) || []
+  try {
+    valueCache.value[propertyId] = (await listPropertyValues(propertyId)) || []
+  } catch {
+    // 加载失败不缓存空结果：保留后续切换属性时的重试机会。
+  }
+}
+
+// 编辑回显：先拉取详情，再预取每条 SKU 规格引用到的属性值清单。属性值
+// 下拉的选择框 @change 只在值实际变化时触发，编辑已选好的属性不会触发
+// onPropertyChange，若不预取用户只能看到快照回落的当前值、无法改选其它值。
+async function loadSPUForEdit(id: number) {
+  const data = await getProductSPU(id)
+  const propertyIDs = new Set<number>()
+  for (const sku of data?.skus || []) {
+    for (const p of sku?.properties || []) {
+      if (p?.propertyId) propertyIDs.add(p.propertyId)
+    }
+  }
+  await Promise.allSettled([...propertyIDs].map((propertyID) => ensureValues(propertyID)))
+  return data
 }
 
 function onPropertyChange(p: any) {
@@ -351,13 +370,15 @@ function onPropertyChange(p: any) {
   if (p.propertyId) void ensureValues(p.propertyId)
 }
 
-// 属性值下拉候选：优先缓存清单；编辑回显时缓存未就绪则回落规格快照里的
-// 当前值（快照带 valueName），保证显示不退化为裸 ID。
+// 属性值下拉候选：优先缓存清单，并把当前已选值（快照带 valueName）合入
+// ——编辑回显或该值已从主数据删除时，保证显示不退化为裸 ID。
 function valueOptions(p: any) {
   const cached = p.propertyId ? valueCache.value[p.propertyId] : undefined
-  if (cached?.length) return cached
-  if (p.valueId && (p as any).valueName) return [{ id: p.valueId, name: (p as any).valueName }]
-  return []
+  const list = Array.isArray(cached) ? [...cached] : []
+  if (p.valueId && (p as any).valueName && !list.some((v: any) => v.id === p.valueId)) {
+    list.push({ id: p.valueId, name: (p as any).valueName })
+  }
+  return list
 }
 
 // ---------- 提交前规整（照 crm 合同页 normalizeSubmit 形状） ----------
@@ -392,18 +413,20 @@ function normalizeSubmit(payload: any, mode: 'create' | 'update') {
       },
     ]
   } else {
-    out.skus = skus
-      .filter((s: any) => Array.isArray(s.properties) && s.properties.length > 0)
-      .map((s: any) => ({
-        properties: s.properties
-          .filter((p: any) => p.propertyId && p.valueId)
-          .map((p: any) => ({ propertyId: p.propertyId, valueId: p.valueId })),
-        price: s.price || '0.00',
-        ...(s.marketPrice ? { marketPrice: s.marketPrice } : {}),
-        picUrl: s.picUrl || '',
-        stock: Number(s.stock) || 0,
-        first: !!s.first,
-      }))
+    // 不静默剔除未填完的 SKU/规格行：剔除会让残缺输入以「合法子集」落库
+    //（例如只选了属性的半截规格行被悄悄删掉）。全部原样提交，由后端
+    // ValidateSPUSKUs / 规格引用校验返回明确的 400 文案。
+    out.skus = skus.map((s: any) => ({
+      properties: (Array.isArray(s.properties) ? s.properties : []).map((p: any) => ({
+        propertyId: p.propertyId || 0,
+        valueId: p.valueId || 0,
+      })),
+      price: s.price || '0.00',
+      ...(s.marketPrice ? { marketPrice: s.marketPrice } : {}),
+      picUrl: s.picUrl || '',
+      stock: Number(s.stock) || 0,
+      first: !!s.first,
+    }))
   }
   if (mode === 'update') out.id = payload.id
   return out

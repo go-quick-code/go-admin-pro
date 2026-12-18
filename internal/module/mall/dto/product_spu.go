@@ -69,6 +69,8 @@ type SPUUpdateReq struct {
 }
 
 // SPUStatusReq 上下架（PUT /mall/product/spu/:id/status）：0 下架 / 1 上架。
+// Status 用指针：0（下架）是合法值，非指针零值无法区分「未传」与「0」，
+// 空 body/缺字段会静默把商品下架，必须由 binding required 拒绝。
 type SPUStatusReq struct {
-	Status int8 `json:"status"`
+	Status *int8 `json:"status" binding:"required"`
 }

@@ -50,6 +50,9 @@ func (s *Service) CreateProductCategory(ctx context.Context, req *dto.CategorySa
 	if err := s.validateCategoryParent(ctx, req.ParentID, 0); err != nil {
 		return nil, err
 	}
+	if err := s.ensureCategoryParentHasNoSPUs(ctx, req.ParentID); err != nil {
+		return nil, err
+	}
 	row := &model.ProductCategory{
 		ParentID: req.ParentID,
 		Name:     name,
@@ -79,6 +82,12 @@ func (s *Service) UpdateProductCategory(ctx context.Context, req *dto.CategoryUp
 	}
 	if err := s.validateCategoryParent(ctx, req.ParentID, row.ID); err != nil {
 		return err
+	}
+	// 挂到新父级时父级必须仍是叶子（无挂 SPU）；父级未变不重复拦截存量数据。
+	if req.ParentID != row.ParentID {
+		if err := s.ensureCategoryParentHasNoSPUs(ctx, req.ParentID); err != nil {
+			return err
+		}
 	}
 	fields := map[string]any{
 		"parent_id": req.ParentID,
@@ -139,6 +148,23 @@ func (s *Service) validateCategoryParent(ctx context.Context, parentID, selfID i
 		return err
 	}
 	return ValidateCategoryParent(list, parentID, selfID)
+}
+
+// ensureCategoryParentHasNoSPUs 校验目标父分类尚未挂 SPU：分类只有在叶子
+// 状态下才允许挂 SPU（spec §3.2），若父分类已经关联 SPU 再给它挂子分类
+// （或把另一分类移入其下），父分类就变成非叶子却仍挂着商品，违反叶子约束。
+func (s *Service) ensureCategoryParentHasNoSPUs(ctx context.Context, parentID int64) error {
+	if parentID == model.ProductCategoryRootID {
+		return nil
+	}
+	spuCount, err := s.repo.CountSPUsByCategory(ctx, parentID)
+	if err != nil {
+		return err
+	}
+	if spuCount > 0 {
+		return xerr.Conflict("上级分类下已挂商品（SPU），不能再挂子分类：商品只能挂叶子分类")
+	}
+	return nil
 }
 
 // validateCategoryReq 校验分类公共字段：名称必填 ≤64、状态枚举。返回归一化

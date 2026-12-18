@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 
 	"gorm.io/gorm"
 
@@ -75,6 +76,9 @@ func validatePointChange(ch PointChange) error {
 	if ch.Point == 0 {
 		return xerr.BadRequest("变动积分不能为 0：正数入账、负数扣减")
 	}
+	if err := validatePointRange(ch.Point); err != nil {
+		return err
+	}
 	if err := ValidatePointRemark(ch.Remark); err != nil {
 		return err
 	}
@@ -134,10 +138,17 @@ func (s *Service) applyPointChangeTx(ctx context.Context, tx *mallrepo.Repositor
 		return nil, err
 	}
 	// 2) 锁内预判（行锁已持有，无并发窗；SQL 条件是负余额禁令的最终裁决）。
-	after := current.PointBalance + ch.Point
-	if after < 0 {
+	// 以 int64 计算变动后余额并同时校验上下界：积分列是 signed 32-bit，
+	// 正向溢出必须在这里拦成 409/400，不能回绕成负数或交给 MySQL 报 500。
+	after64 := int64(current.PointBalance) + int64(ch.Point)
+	if after64 < 0 {
 		return nil, xerr.Conflict(pointShortMessage(ch, current.PointBalance))
 	}
+	if after64 > math.MaxInt32 {
+		return nil, xerr.Conflict(fmt.Sprintf("积分余额超出上限：当前余额 %d，变动 %d，上限 %d",
+			current.PointBalance, ch.Point, int64(math.MaxInt32)))
+	}
+	after := int(after64)
 	// 3) 更新余额。SQL 条件是双保险：出向影响 0 行 → 409。
 	rows, err := tx.UpdateMemberPointBalance(ctx, tenantID, ch.UserID, int64(ch.Point), ch.Point < 0)
 	if err != nil {
@@ -235,7 +246,11 @@ func (s *Service) GetPointConfig(ctx context.Context) (*model.MemberPointConfig,
 // mall:point:update）：point_per_yuan ≥ 0（400）；行缺失先惰性建行再更新
 // （单行 upsert）。
 func (s *Service) UpdatePointConfig(ctx context.Context, req *dto.PointConfigSaveReq) (*model.MemberPointConfig, error) {
-	if err := ValidatePointPerYuan(req.PointPerYuan); err != nil {
+	if req.PointPerYuan == nil {
+		return nil, xerr.BadRequest("point_per_yuan 不能为空")
+	}
+	pointPerYuan := *req.PointPerYuan
+	if err := ValidatePointPerYuan(pointPerYuan); err != nil {
 		return nil, err
 	}
 	if err := ValidatePointRemark(req.Remark); err != nil {
@@ -251,7 +266,7 @@ func (s *Service) UpdatePointConfig(ctx context.Context, req *dto.PointConfigSav
 		if _, err := tx.EnsurePointConfig(ctx, tenantID); err != nil {
 			return err
 		}
-		if err := tx.UpdatePointConfigFields(ctx, tenantID, req.PointPerYuan, remark); err != nil {
+		if err := tx.UpdatePointConfigFields(ctx, tenantID, pointPerYuan, remark); err != nil {
 			return err
 		}
 		cur, err := tx.FindPointConfig(ctx, tenantID)

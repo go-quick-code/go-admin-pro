@@ -149,10 +149,10 @@ const (
 	// mallPayAppChannelMockID 是 mall 应用的 mock 渠道绑定（C 端发起支付的
 	// 渠道域，当前唯一绑定）。
 	mallPayAppChannelMockID int64 = 5012
-	// mallPayAppChannelWalletID 是 wallet 渠道绑定的预留 ID（当前不落行）：
+	// mallPayAppChannelWalletID 是 wallet 渠道绑定的预留段位 ID（当前不落行）：
 	// run-11 安全审计 C1 止血——mall 应用不再绑定 wallet（根因与实证链见
-	// seedMallPayApp 注释）；pay_demo 哨兵排除清单仍引用本 ID（排除断言
-	// 对未落行的预留 ID 恒真，根因修复开放 wallet 绑定时复用该段位）。
+	// seedMallPayApp 注释）；根因修复开放 wallet 绑定时按空闲 ID 重新分配
+	//（固定 ID 5013 会被后续自增行占用，不能当作已保留的主键）。
 	mallPayAppChannelWalletID int64 = 5013
 )
 

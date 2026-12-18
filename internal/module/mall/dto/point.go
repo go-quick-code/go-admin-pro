@@ -23,8 +23,10 @@ type PointRecordPageReq struct {
 }
 
 // PointConfigSaveReq 更新积分配置（PUT /mall/point-config，权限
-// mall:point:update）：point_per_yuan ≥ 0（0 = 支付不入账，合法）。
+// mall:point:update）：point_per_yuan ≥ 0（0 = 支付不入账，合法）。字段用
+// 指针 + required：0 是合法值，非指针零值会把「未传」静默当成 0（关闭
+// 全租户积分入账），必须明确区分缺省与显式 0。
 type PointConfigSaveReq struct {
-	PointPerYuan int    `json:"pointPerYuan" binding:"gte=0"`
+	PointPerYuan *int   `json:"pointPerYuan" binding:"required,gte=0"`
 	Remark       string `json:"remark" binding:"max=500"`
 }

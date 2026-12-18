@@ -49,6 +49,7 @@ CREATE TABLE `trade_order` (
   PRIMARY KEY (`id`),
   UNIQUE KEY `uk_trade_order_no` (`tenant_id`,`no`),
   KEY `idx_trade_order_user` (`tenant_id`,`user_id`,`status`),
+  KEY `idx_trade_order_timeout` (`tenant_id`,`status`,`created_at`),
   KEY `idx_trade_order_deleted_at` (`deleted_at`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='商城订单（租户级，状态机五态，金额服务端定）';
 

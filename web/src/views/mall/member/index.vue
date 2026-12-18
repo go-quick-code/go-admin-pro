@@ -9,7 +9,6 @@
       perm-prefix="mall:member"
       title="会员管理"
       dialog-width="680px"
-      @row-click="openDetail"
     >
       <template #toolbar>
         <el-button v-if="canPointQuery" @click="openPointConfig">积分规则</el-button>
@@ -294,6 +293,7 @@ onMounted(async () => {
 async function toggleStatus(row: any) {
   const next = row.status === 0 ? 1 : 0
   await updateMemberStatus(row.id, next)
+  row.status = next
   ElMessage.success(next === 0 ? '已启用' : '已停用')
 }
 
@@ -306,6 +306,7 @@ const detailTab = ref('info')
 async function openDetail(row: any) {
   const data = await getMember(row.id)
   detail.value = data
+  detailTab.value = 'info'
   detailVisible.value = true
 }
 
@@ -403,9 +404,11 @@ const configSubmitting = ref(false)
 const configForm = ref({ pointPerYuan: 1, remark: '' })
 
 async function openPointConfig() {
-  configVisible.value = true
+  // 先取到服务端配置再开弹窗：避免加载完成前用户拿默认值保存覆盖服务端
+  // 配置，或 GET 失败时弹窗保留可保存的陈旧值。
   const data = await getPointConfig()
   configForm.value = { pointPerYuan: data?.pointPerYuan ?? 1, remark: data?.remark || '' }
+  configVisible.value = true
 }
 
 async function submitPointConfig() {

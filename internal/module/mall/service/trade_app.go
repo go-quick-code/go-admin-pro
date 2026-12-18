@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"encoding/json"
+	"sort"
 	"strings"
 
 	"github.com/go-quick-code/go-admin-pro/internal/module/mall/dto"
@@ -179,8 +180,13 @@ func (s *Service) createOrderTx(ctx context.Context, tx *mallrepo.Repository, te
 	if err != nil {
 		return nil, orderAmountError(err)
 	}
-	// 5) 逐 SKU 行锁扣减库存（0 行 → 409；SKU 现值已在对账时读得）。
-	for _, l := range lines {
+	// 5) 逐 SKU 行锁扣减库存（0 行 → 409；SKU 现值已在对账时读得）。按
+	// SKUID 升序加锁（不按购物车行序）：与取消/关单的回补路径（同按 SKUID
+	// 升序）保持全局一致的加锁顺序，避免两笔多 SKU 订单互持对方所需行锁
+	// 造成 InnoDB 死锁（1213 → 500）。订单项仍按购物车行序落库。
+	deductLines := append([]settlementLine(nil), lines...)
+	sort.Slice(deductLines, func(i, j int) bool { return deductLines[i].SKUID < deductLines[j].SKUID })
+	for _, l := range deductLines {
 		rows, err := tx.DeductSKUStock(ctx, tenantID, l.SKUID, l.Count)
 		if err != nil {
 			return nil, err
@@ -264,7 +270,7 @@ func ensureRawJSON(raw json.RawMessage) json.RawMessage {
 // AppPageOrders 我的订单分页（GET /mall/app/trade/order/page）：user_id 恒取
 // 当前会员（越权谓词）；status 过滤 ∈ 五态枚举（非法 400）。分页项含订单
 // 主行（items 随详情端点，列表不带）。
-func (s *Service) AppPageOrders(ctx context.Context, userID int64, req *dto.AppOrderPageReq) ([]model.TradeOrder, int64, error) {
+func (s *Service) AppPageOrders(ctx context.Context, userID int64, req *dto.AppOrderPageReq) ([]dto.AppOrderResp, int64, error) {
 	var status *int8
 	if req.Status != nil {
 		if !model.IsTradeOrderStatus(*req.Status) {
@@ -274,7 +280,18 @@ func (s *Service) AppPageOrders(ctx context.Context, userID int64, req *dto.AppO
 	}
 	page := web.PageQuery{PageNo: req.PageNo, PageSize: req.PageSize}
 	page.Normalize()
-	return s.repo.ListOrders(ctx, mallrepo.OrderFilter{UserID: userID, Status: status}, page)
+	orders, total, err := s.repo.ListOrders(ctx, mallrepo.OrderFilter{UserID: userID, Status: status}, page)
+	if err != nil {
+		return nil, 0, err
+	}
+	// 收窄为 C 端订单视图（与详情同源 appOrderResp）：剥离 model.TradeOrder
+	// 上的 adminRemark/payOrderId/payOrderNo/payChannelCode/type/tenantId 等
+	// 管理面字段；列表不带 items（空切片）。
+	out := make([]dto.AppOrderResp, 0, len(orders))
+	for i := range orders {
+		out = append(out, *appOrderResp(&orders[i], nil))
+	}
+	return out, total, nil
 }
 
 // AppGetOrder 我的订单详情（GET /mall/app/trade/order/:id）：user_id 越权

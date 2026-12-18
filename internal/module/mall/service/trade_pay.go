@@ -104,6 +104,16 @@ func (s *Service) linkPayOrderAfterCreate(ctx context.Context, tenantID, userID 
 			"orderNo", out.No, "err", err)
 		return
 	}
+	// 幂等快路径会把同 (app_id, merchant_order_id) 的既有 pay 单原样返回，
+	// 不校验金额/主体（pay CreateOrder 的消费方自负其责口径）。记回前必须
+	// 校验这张复用单确实属于本订单/本会员/本金额，否则会把他人（或历史
+	// 错配）的支付单绑定到本单，后续发起支付被 pay 本人校验/金额守卫拒绝。
+	if payOrder == nil || payOrder.MerchantOrderID != out.No ||
+		payOrder.UserID != userID || payOrder.Price.Cents() != out.PayMoney.Cents() {
+		slog.Warn("mall 下单挂支付单失败：复用支付单与订单归属/金额不一致",
+			"orderNo", out.No, "memberID", userID, "orderPayMoney", out.PayMoney)
+		return
+	}
 	if err := s.repo.UpdateOrderPayOrder(ctx, tenantID, out.ID, payOrder.ID, payOrder.No); err != nil {
 		slog.Warn("mall 下单记回 payOrderId 失败（发起支付时按 SO 幂等复用）",
 			"orderNo", out.No, "payOrderID", payOrder.ID, "err", err)
@@ -169,6 +179,13 @@ func (s *Service) AppPayOrder(ctx context.Context, memberID, orderID int64, req 
 	}, userIP)
 	if err != nil {
 		return nil, err
+	}
+	// 复用校验前置（幂等快路径不校验金额/主体，见 linkPayOrderAfterCreate）：
+	// 复用单必须属于当前会员且金额/单号与本订单一致，不一致拒绝发起
+	//（不把错配单交给 SubmitOrder/后续回调）。
+	if payOrder == nil || payOrder.MerchantOrderID != order.No ||
+		payOrder.UserID != memberID || payOrder.Price.Cents() != order.PayMoney.Cents() {
+		return nil, xerr.Conflict("订单支付单信息不一致，无法发起支付，请重新下单")
 	}
 	// 复用校验（PR #184 审查 P2）：pay CreateOrder 幂等快路径对同号返回任意
 	// 状态的原单。口径与窗口：

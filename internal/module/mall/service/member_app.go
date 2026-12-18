@@ -58,7 +58,8 @@ func (s *Service) AppRegister(ctx context.Context, req *dto.AppRegisterReq) (*dt
 	if err := ValidateMemberMobile(mobile); err != nil {
 		return nil, err
 	}
-	if err := ValidateMemberAppPassword(req.Password); err != nil {
+	password := strings.TrimSpace(req.Password)
+	if err := ValidateMemberAppPassword(password); err != nil {
 		return nil, err
 	}
 	nickname := trimString(req.Nickname)
@@ -66,7 +67,7 @@ func (s *Service) AppRegister(ctx context.Context, req *dto.AppRegisterReq) (*dt
 		// 昵称选填，缺省取手机号（与管理端 CreateMember 同款默认）。
 		nickname = mobile
 	}
-	hash, err := bcrypt.GenerateFromPassword([]byte(req.Password), bcrypt.DefaultCost)
+	hash, err := bcrypt.GenerateFromPassword([]byte(password), bcrypt.DefaultCost)
 	if err != nil {
 		return nil, xerr.Internal(err)
 	}
@@ -111,13 +112,17 @@ func (s *Service) AppRegister(ctx context.Context, req *dto.AppRegisterReq) (*dt
 func (s *Service) AppLogin(ctx context.Context, req *dto.AppLoginReq) (*dto.AppAuthResp, error) {
 	ctx = tenant.WithTenantID(ctx, tenant.DefaultID)
 	mobile := trimString(req.Mobile)
+	// 密码口径与管理端 CreateMember/AppRegister 一致：统一去首尾空白后
+	// 比对（注册侧同样以 trim 后的值做长度/字节校验并散列，避免「校验
+	// 的是 trim 值、散列/比对的是原值」的口径分裂）。
+	password := strings.TrimSpace(req.Password)
 	row, err := s.repo.FindMemberByMobile(ctx, mobile)
 	if err != nil {
 		return nil, err
 	}
 	if row == nil {
 		// 不存在号：dummy 哈希空跑等成本比对后同答（恒时口径，见函数头）。
-		_ = bcrypt.CompareHashAndPassword([]byte(appLoginDummyHash), []byte(req.Password))
+		_ = bcrypt.CompareHashAndPassword([]byte(appLoginDummyHash), []byte(password))
 		return nil, xerr.Business(appLoginBizCode, appLoginFailedMsg)
 	}
 	if row.PasswordHash == "" {
@@ -125,7 +130,7 @@ func (s *Service) AppLogin(ctx context.Context, req *dto.AppLoginReq) (*dto.AppA
 		// 与「密码错误」同答（bcrypt 对空哈希比对也必失败，这里显式短路）。
 		return nil, xerr.Business(appLoginBizCode, appLoginFailedMsg)
 	}
-	if err := bcrypt.CompareHashAndPassword([]byte(row.PasswordHash), []byte(req.Password)); err != nil {
+	if err := bcrypt.CompareHashAndPassword([]byte(row.PasswordHash), []byte(password)); err != nil {
 		return nil, xerr.Business(appLoginBizCode, appLoginFailedMsg)
 	}
 	if row.Status != model.StatusEnable {
@@ -238,7 +243,16 @@ func (s *Service) AppListAddresses(ctx context.Context, memberID int64) ([]model
 // 默认 → 显式默认时同事务先清旧默认再插入（互斥不变量：单会员至多一个
 // is_default=1、至多 appAddressLimit 条；锁使并发新增串行化）。
 func (s *Service) AppCreateAddress(ctx context.Context, memberID int64, req *dto.AppAddressSaveReq) (*model.MemberAddress, error) {
-	if err := ValidateAddressInput(req.ReceiverName, req.ReceiverMobile, req.Province, req.City, req.District, req.Detail); err != nil {
+	// 先 trim 再校验并落库同一份归一化值：ValidateMemberMobile 内部会 trim、
+	// validateAddressText 只数字符，原值直存会让「前后补空白」通过校验后
+	// 写入超列宽（varchar(20) 手机号）或落库全空白字段。
+	receiverName := trimString(req.ReceiverName)
+	receiverMobile := trimString(req.ReceiverMobile)
+	province := trimString(req.Province)
+	city := trimString(req.City)
+	district := trimString(req.District)
+	detail := trimString(req.Detail)
+	if err := ValidateAddressInput(receiverName, receiverMobile, province, city, district, detail); err != nil {
 		return nil, err
 	}
 	if err := ValidateAddressDefault(req.IsDefault); err != nil {
@@ -246,12 +260,12 @@ func (s *Service) AppCreateAddress(ctx context.Context, memberID int64, req *dto
 	}
 	row := &model.MemberAddress{
 		UserID:         memberID,
-		ReceiverName:   req.ReceiverName,
-		ReceiverMobile: req.ReceiverMobile,
-		Province:       req.Province,
-		City:           req.City,
-		District:       req.District,
-		Detail:         req.Detail,
+		ReceiverName:   receiverName,
+		ReceiverMobile: receiverMobile,
+		Province:       province,
+		City:           city,
+		District:       district,
+		Detail:         detail,
 	}
 	err := s.repo.Transaction(ctx, func(tx *mallrepo.Repository) error {
 		if err := lockAppMember(ctx, tx, memberID); err != nil {
@@ -286,7 +300,13 @@ func (s *Service) AppCreateAddress(ctx context.Context, memberID int64, req *dto
 // 时同事务清旧默认 → 白名单列更新（is_default=0 的更新不清他人默认位——谓词
 // 只打本行）。
 func (s *Service) AppUpdateAddress(ctx context.Context, memberID, id int64, req *dto.AppAddressSaveReq) error {
-	if err := ValidateAddressInput(req.ReceiverName, req.ReceiverMobile, req.Province, req.City, req.District, req.Detail); err != nil {
+	receiverName := trimString(req.ReceiverName)
+	receiverMobile := trimString(req.ReceiverMobile)
+	province := trimString(req.Province)
+	city := trimString(req.City)
+	district := trimString(req.District)
+	detail := trimString(req.Detail)
+	if err := ValidateAddressInput(receiverName, receiverMobile, province, city, district, detail); err != nil {
 		return err
 	}
 	if err := ValidateAddressDefault(req.IsDefault); err != nil {
@@ -304,12 +324,12 @@ func (s *Service) AppUpdateAddress(ctx context.Context, memberID, id int64, req 
 			return xerr.NotFound("收货地址不存在")
 		}
 		fields := map[string]any{
-			"receiver_name":   req.ReceiverName,
-			"receiver_mobile": req.ReceiverMobile,
-			"province":        req.Province,
-			"city":            req.City,
-			"district":        req.District,
-			"detail":          req.Detail,
+			"receiver_name":   receiverName,
+			"receiver_mobile": receiverMobile,
+			"province":        province,
+			"city":            city,
+			"district":        district,
+			"detail":          detail,
 		}
 		if req.IsDefault == 1 {
 			if err := tx.ClearDefaultAddress(ctx, memberID); err != nil {

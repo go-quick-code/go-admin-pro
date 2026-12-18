@@ -76,7 +76,7 @@ func (h *Handler) UpdateProductSPUStatus(c *gin.Context) {
 	if !bindJSON(c, &req) {
 		return
 	}
-	if err := h.svc.UpdateProductSPUStatus(c.Request.Context(), id, req.Status); err != nil {
+	if err := h.svc.UpdateProductSPUStatus(c.Request.Context(), id, *req.Status); err != nil {
 		response.Fail(c, err)
 		return
 	}

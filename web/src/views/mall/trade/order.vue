@@ -20,7 +20,7 @@
           start-placeholder="下单开始"
           end-placeholder="下单结束"
           style="width: 260px"
-          @change="tableRef?.reload?.()"
+          @change="onTimeRangeChange"
         />
         <!-- 导出（mall:trade:export）：复用列表筛选与时间区间，空值/分页由 ExcelActions 剔除。 -->
         <ExcelActions
@@ -203,6 +203,12 @@ const searchItems = [
 // 时间区间并入分页查询参数（ProTable 搜索项无 daterange，照 erp stock-record
 // 先例；end 纯日期「含当日」语义由后端外推）。
 const timeRange = ref<[string, string] | null>(null)
+// 时间区间变更 = 筛选条件变化：先回第一页再重载（ProTable.reload 沿用当前
+// query.pageNo，停在旧页码会因筛选后结果页数变少而显示空页）。
+function onTimeRangeChange() {
+  if (tableRef.value?.query) tableRef.value.query.pageNo = 1
+  tableRef.value?.reload?.()
+}
 function withTimeRange(params: any) {
   return {
     ...params,

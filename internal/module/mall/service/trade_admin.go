@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"fmt"
+	"sort"
 	"strings"
 	"time"
 
@@ -227,7 +228,11 @@ func restoreOrderStock(ctx context.Context, tx *mallrepo.Repository, tenantID, o
 	if err != nil {
 		return err
 	}
-	for _, it := range items {
+	// 与下单扣减保持同一全局加锁顺序：按 SKUID 升序回补（订单项原序落库，
+	// 这里只排序加锁副本），消除多 SKU 并发下单/取消/关单的行锁反转死锁。
+	sorted := append([]model.TradeOrderItem(nil), items...)
+	sort.Slice(sorted, func(i, j int) bool { return sorted[i].SKUID < sorted[j].SKUID })
+	for _, it := range sorted {
 		rows, err := tx.RestoreSKUStock(ctx, tenantID, it.SKUID, it.Count)
 		if err != nil {
 			return err

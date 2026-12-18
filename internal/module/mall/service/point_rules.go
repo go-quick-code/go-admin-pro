@@ -2,6 +2,7 @@ package service
 
 import (
 	"fmt"
+	"math"
 	"strings"
 	"unicode/utf8"
 
@@ -26,13 +27,26 @@ func ValidatePointBizType(bizType string) error {
 	return nil
 }
 
+// validatePointRange 校验变动积分落在积分列 int（signed 32-bit）范围内：
+// member_user.point_balance / member_point_record.point / balance_after 三列
+// 均为 MySQL int，超界值让 MySQL 报 out-of-range（被翻译为 500）或在 Go
+// int 加总时回绕成负数误报 409。入口统一拦成 400。
+func validatePointRange(point int) error {
+	if int64(point) > math.MaxInt32 || int64(point) < math.MinInt32 {
+		return xerr.BadRequest(fmt.Sprintf("变动积分 %d 超出范围：期望 [%d, %d] 的整数",
+			point, int64(math.MinInt32), int64(math.MaxInt32)))
+	}
+	return nil
+}
+
 // ValidateAdjustPoint 校验变动积分：非零（正入负出，0 拒绝——调整弹窗与
-// 入账入口共用同一规则，spec §4「point 可正可负，0 拒绝」）。
+// 入账入口共用同一规则，spec §4「point 可正可负，0 拒绝」），且不超出
+// 32 位积分列范围。
 func ValidateAdjustPoint(point int) error {
 	if point == 0 {
 		return xerr.BadRequest("变动积分不能为 0：正数入账、负数扣减")
 	}
-	return nil
+	return validatePointRange(point)
 }
 
 // ValidatePointRemark 校验调整备注：选填，≤500 字（DB varchar(500) 按

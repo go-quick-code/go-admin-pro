@@ -212,39 +212,41 @@ func payDemoChannelRegistry(ctx context.Context, repo *payrepo.Repository, svc *
 // mall 支付应用（issue #181，T8 基础种子 seedMallPayApp，固定 ID 5011 +
 // mock 绑定 5012；wallet 绑定 5013 是预留 ID 当前不落行——run-11 审计 C1
 // 止血，见 seedMallPayApp 注释）与 pay_channel 同理是常驻配置行、非演示
-// 数据信号：pay_app/pay_app_channel 两行哨兵对 mall 固定 ID 显式排除
-// （排除清单含预留 ID 5013，对未落行恒真；根因修复恢复 wallet 绑定时
-// 无需改这里）——否则基础种子先落 mall 应用行会让演示哨兵在全新库上
-// 永真、pay 演示数据在 GAP_SEED_DEMO=true 时整段跳过（回归）。
+// 数据信号：pay_app/pay_app_channel 两行哨兵按表各自排除 mall 种子自己的
+// 那一行（pay_app 只排除 5011、pay_app_channel 只排除 5012）——不能把
+// 5011–5013 一并从两张表排除：自增主键在写入 5011/5012 后分别推进到
+// 5012/5013，管理员手建的第一条 pay_app/pay_app_channel 正会落到这些
+// 被排除的 ID 上，哨兵会把真实人工数据漏判为空、进而误种 pay 演示数据。
+// ——否则基础种子先落 mall 应用行会让演示哨兵在全新库上永真、pay 演示
+// 数据在 GAP_SEED_DEMO=true 时整段跳过（回归）。
 func payDemoSkipReason(db *gorm.DB) (string, error) {
 	checks := []struct {
 		label string
 		model any
-		// excludeMallSeed 为 true 时排除 mall 基础种子固定 ID 行（仅
-		// pay_app/pay_app_channel 两表需要——mall 种子只落这两表）。
-		excludeMallSeed bool
+		// excludeIDs 是各表需从哨兵统计中排除的 mall 基础种子固定 ID 行
+		//（仅 pay_app/pay_app_channel 两表需要——mall 种子只落这两表）。
+		excludeIDs []int64
 	}{
-		{"pay_app", &paymodel.App{}, true},
-		{"pay_app_channel", &paymodel.AppChannel{}, true},
-		{"pay_wallet_recharge_package", &paymodel.WalletRechargePackage{}, false},
-		{"pay_wallet_recharge", &paymodel.WalletRecharge{}, false},
-		{"pay_wallet", &paymodel.Wallet{}, false},
-		{"pay_wallet_transaction", &paymodel.WalletTransaction{}, false},
-		{"pay_order", &paymodel.Order{}, false},
-		{"pay_order_extension", &paymodel.OrderExtension{}, false},
-		{"pay_refund", &paymodel.Refund{}, false},
-		{"pay_transfer", &paymodel.Transfer{}, false},
-		{"pay_notify_task", &paymodel.NotifyTask{}, false},
-		{"pay_demo_order", &paymodel.DemoOrder{}, false},
-		{"pay_demo_withdraw", &paymodel.DemoWithdraw{}, false},
+		{"pay_app", &paymodel.App{}, []int64{mallPayAppID}},
+		{"pay_app_channel", &paymodel.AppChannel{}, []int64{mallPayAppChannelMockID}},
+		{"pay_wallet_recharge_package", &paymodel.WalletRechargePackage{}, nil},
+		{"pay_wallet_recharge", &paymodel.WalletRecharge{}, nil},
+		{"pay_wallet", &paymodel.Wallet{}, nil},
+		{"pay_wallet_transaction", &paymodel.WalletTransaction{}, nil},
+		{"pay_order", &paymodel.Order{}, nil},
+		{"pay_order_extension", &paymodel.OrderExtension{}, nil},
+		{"pay_refund", &paymodel.Refund{}, nil},
+		{"pay_transfer", &paymodel.Transfer{}, nil},
+		{"pay_notify_task", &paymodel.NotifyTask{}, nil},
+		{"pay_demo_order", &paymodel.DemoOrder{}, nil},
+		{"pay_demo_withdraw", &paymodel.DemoWithdraw{}, nil},
 	}
 	for _, check := range checks {
 		var count int64
 		q := tenant.Skip(db).Unscoped().Model(check.model)
-		if check.excludeMallSeed {
-			// 排除 mall 基础种子固定 ID 行（5011 应用 + 5012 绑定 + 5013
-			// wallet 预留 ID——当前不落行，排除恒真）。
-			q = q.Where("id NOT IN ?", []int64{mallPayAppID, mallPayAppChannelMockID, mallPayAppChannelWalletID})
+		if len(check.excludeIDs) > 0 {
+			// 只排除本表 mall 基础种子自己的固定 ID 行（见函数头）。
+			q = q.Where("id NOT IN ?", check.excludeIDs)
 		}
 		if err := q.Count(&count).Error; err != nil {
 			return "", fmt.Errorf("统计 %s: %w", check.label, err)
