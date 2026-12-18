@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"net/http"
 
 	"gorm.io/gorm"
 
@@ -96,7 +97,9 @@ func pointShortMessage(ch PointChange, current int) string {
 //
 // 流程（单事务，照 pay ApplyWalletChange 同构）：
 //  1. SELECT ... FOR UPDATE 锁会员行，读当前余额；
-//  2. 锁内预判：变动后余额 < 0 → 409（SQL 条件是最终裁决，预判只为文案）；
+//  2. 锁内预判：变动后余额 < 0 → 409；变动后余额 > MaxInt32 → 409 且包装
+//     ErrPointBalanceOverflow 哨兵（手工调整等入口拒绝溢出；支付联动识别
+//     哨兵降级跳过该笔奖励）；SQL 条件是最终裁决，预判只为文案；
 //  3. 条件 UPDATE point_balance（出向 `AND point_balance + ? >= 0` SQL 双保险；
 //     0 行 → 409）；
 //  4. 插入流水（point 正入负出 + balance_after 快照）。
@@ -145,8 +148,11 @@ func (s *Service) applyPointChangeTx(ctx context.Context, tx *mallrepo.Repositor
 		return nil, xerr.Conflict(pointShortMessage(ch, current.PointBalance))
 	}
 	if after64 > math.MaxInt32 {
-		return nil, xerr.Conflict(fmt.Sprintf("积分余额超出上限：当前余额 %d，变动 %d，上限 %d",
-			current.PointBalance, ch.Point, int64(math.MaxInt32)))
+		// 手工调整等共用入口返回 409 语义；包装 ErrPointBalanceOverflow 哨兵
+		// 供支付成功联动 errors.Is 识别并降级跳过该笔积分奖励。
+		return nil, xerr.Wrap(ErrPointBalanceOverflow, http.StatusConflict, http.StatusConflict,
+			fmt.Sprintf("积分余额超出上限：当前余额 %d，变动 %d，上限 %d",
+				current.PointBalance, ch.Point, int64(math.MaxInt32)))
 	}
 	after := int(after64)
 	// 3) 更新余额。SQL 条件是双保险：出向影响 0 行 → 409。
