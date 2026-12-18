@@ -112,7 +112,8 @@ func appAddressFrom(row *model.MemberAddress) *dto.AppAddress {
 //  5. 逐 SKU 行锁扣减库存（条件 UPDATE，0 行 → 409 库存不足）；
 //  6. 订单 + 订单项落库（成交快照：spu_name/sku_pic/properties/price 现值；
 //     金额三列服务端定；收货快照取自地址）；
-//  7. 清掉已结算的购物车选中项。
+//  7. 按实际结算的购物车行 ID 清掉已结算项（同事务；只删本次结算的 ID，
+//     不按 selected=1 全删——order 事务快照外并发新加购的选中行保留）。
 //
 // 事务提交后「下单即建支付单」（issue #181，T8，主会话裁决为不同事务）：
 // paySvc.CreateOrder 独立事务挂单（merchant_order_id = SO 号幂等）并把
@@ -221,8 +222,13 @@ func (s *Service) createOrderTx(ctx context.Context, tx *mallrepo.Repository, te
 	if err := tx.CreateOrderItems(ctx, items); err != nil {
 		return nil, err
 	}
-	// 7) 清掉已结算的购物车选中项（与订单落库同事务）。
-	if err := tx.DeleteSelectedCarts(ctx, userID); err != nil {
+	// 7) 清掉已结算的购物车行（按本次结算行的 CartID，与订单落库同事务；
+	// 只删结算过的行，事务快照外并发新加购/新选中的行保留）。
+	cartIDs := make([]int64, 0, len(lines))
+	for _, l := range lines {
+		cartIDs = append(cartIDs, l.CartID)
+	}
+	if _, err := tx.DeleteCartRows(ctx, userID, cartIDs); err != nil {
 		return nil, err
 	}
 	return &dto.AppCreateOrderResp{ID: order.ID, No: order.No, PayMoney: order.PayMoney}, nil

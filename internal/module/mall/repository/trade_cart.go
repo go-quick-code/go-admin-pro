@@ -73,7 +73,9 @@ func (r *Repository) UpdateCartSelected(ctx context.Context, id, userID int64, s
 	return res.RowsAffected, res.Error
 }
 
-// DeleteCartRows 物理删除购物车行（本人名下；IDs 由 service 层校验非空）。
+// DeleteCartRows 物理删除购物车行（本人名下；IDs 非空由 service 层校验）。
+// 批量删除端点在事务内比对影响行数（全或无）；下单清车也复用本方法按
+// 本次实际结算的 CartID 删除（不按 selected=1 全删，保留并发新加购行）。
 // 返回删除行数（0 行 = 行不存在/跨租户/跨会员 → service 层 404）。
 func (r *Repository) DeleteCartRows(ctx context.Context, userID int64, ids []int64) (int64, error) {
 	res := r.db.WithContext(ctx).Unscoped().
@@ -107,12 +109,4 @@ func (r *Repository) ListSelectedCarts(ctx context.Context, userID int64) ([]mod
 	var selected int8 = 1
 	err := r.cartQuery(ctx, userID, &selected).Order("id ASC").Find(&list).Error
 	return list, err
-}
-
-// DeleteSelectedCarts 物理删除结算选中行（下单成功后清空已结算项，与订单
-// 落库同事务——service 层调用）。
-func (r *Repository) DeleteSelectedCarts(ctx context.Context, userID int64) error {
-	return r.db.WithContext(ctx).Unscoped().
-		Where("user_id = ? AND selected = 1", userID).
-		Delete(&model.TradeCart{}).Error
 }
