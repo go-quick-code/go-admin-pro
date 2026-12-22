@@ -25,7 +25,7 @@ help:
 	@echo "  make test-integration 运行集成测试（构建标签 integration）"
 	@echo "  make backfill-contract-approval 为存量待审合同补建 bpm 审批实例（幂等）"
 	@echo "  make check        fmt-check + build + vet + test"
-	@echo "  make vet          go vet 静态检查"
+	@echo "  make vet          go vet 静态检查（含 integration 标签）"
 	@echo "  make fmt          gofmt 格式化"
 	@echo "  make tidy         go mod tidy"
 	@echo "  make web-install  安装前端依赖"
@@ -68,6 +68,8 @@ check: fmt-check build vet test
 
 vet:
 	go vet ./...
+	# 同时检查 integration 标签的测试文件（默认 go vet ./... 不编译它们）。
+	go vet -tags=integration ./...
 
 fmt:
 	@pkgs="$$(go list -tags=integration -f '{{.Dir}}' ./...)" || exit 1; \

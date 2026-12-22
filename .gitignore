@@ -17,7 +17,8 @@ logs/
 codegen-output/
 
 # Frontend
-web/node_modules/
+# 不带尾斜杠：同时忽略目录与工作树里指向主检出的 node_modules 软链
+web/node_modules
 web/dist/
 web/.vite/
 web/*.local

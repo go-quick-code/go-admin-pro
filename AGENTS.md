@@ -18,6 +18,10 @@ Single-context: `GLOSSARY.md` and `docs/adr/` at the repo root. See `docs/agents
 
 DB-backed changes: `make verify-migration`. See `docs/agents/verification.md`.
 
+### Worktrees & multi-ticket implementation
+
+Per-ticket worktree + integration branch workflow and subagent prompt templates. See `docs/agents/implement-spec-workflow.md`.
+
 ### Before committing
 
 Run `make check`. For frontend changes, also run `make web-type-check`.

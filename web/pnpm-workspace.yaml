@@ -2,3 +2,6 @@ allowBuilds:
   es5-ext: true
   esbuild: true
   vue-demi: true
+# 工作树用软链共享主检出的 web/node_modules；关闭依赖校验自动安装，
+# 否则软链会触发 ERR_PNPM_UNSAFE_MODULES_DIR。依赖变更时在主检出 web/ 执行 pnpm install。
+verifyDepsBeforeRun: false
