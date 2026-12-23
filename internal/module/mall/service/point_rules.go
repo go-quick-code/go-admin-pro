@@ -1,12 +1,15 @@
 package service
 
 import (
+	"errors"
 	"fmt"
 	"math"
+	"net/http"
 	"strings"
 	"unicode/utf8"
 
 	mallmodel "github.com/go-quick-code/go-admin-pro/internal/module/mall/model"
+	"github.com/go-quick-code/go-admin-pro/internal/pkg/money"
 	"github.com/go-quick-code/go-admin-pro/internal/pkg/xerr"
 )
 
@@ -18,6 +21,45 @@ import (
 //
 // 余额不足（409）与会员不存在（404）不是纯函数可判——由 service 层在
 // 行锁内/存在性查询后翻译。
+
+// ErrOrderPayPointsOverflow 是订单奖励积分计算溢出的哨兵错误（issue #189，
+// docs/mall-review-followup-spec.md §2）：按实付整数元 × 每元积分计算，结果
+// 超出有符号 32 位上限（2147483647）。支付成功联动以 errors.Is 识别该哨兵
+// 并降级跳过该笔积分流水，其它积分错误仍回滚整笔支付认领事务。
+var ErrOrderPayPointsOverflow = errors.New("订单奖励积分计算溢出")
+
+// ErrPointBalanceOverflow 是会员积分余额累加溢出的哨兵错误（issue #189，
+// docs/mall-review-followup-spec.md §2）：现有余额 + 本次变动超出有符号
+// 32 位上限。手工调整等共用入口以 409 语义拒绝，支付成功联动以 errors.Is
+// 识别该哨兵并降级跳过该笔积分流水。
+var ErrPointBalanceOverflow = errors.New("会员积分余额累加溢出")
+
+// OrderPayPoints 计算支付入账积分：实付金额整数元 × point_per_yuan（分位
+// 舍去，向零取整——积分是 int，负实付不可能出现：pay_money 服务端定为
+// item − discount + postage 的非负结果）。perYuan ≤ 0 或实付不足 1 元 → 0。
+// 乘法以 int64 计算并用除法防溢出，结果须落在积分列 int（signed 32-bit）
+// 上限内，越界返回包装 ErrOrderPayPointsOverflow 的 400 错误（支付联动以
+// errors.Is 识别并跳过该笔积分奖励；纯函数便于单测边界）。
+func OrderPayPoints(payMoney money.Money, perYuan int) (int, error) {
+	if perYuan <= 0 {
+		return 0, nil
+	}
+	yuan := payMoney.Cents() / 100
+	if yuan <= 0 {
+		return 0, nil
+	}
+	if int64(perYuan) > math.MaxInt64/yuan {
+		return 0, xerr.Wrap(ErrOrderPayPointsOverflow, http.StatusBadRequest, http.StatusBadRequest,
+			fmt.Sprintf("订单支付积分计算溢出：实付 %s 元 × %d 积分/元", payMoney, perYuan))
+	}
+	points := yuan * int64(perYuan)
+	if points > math.MaxInt32 {
+		return 0, xerr.Wrap(ErrOrderPayPointsOverflow, http.StatusBadRequest, http.StatusBadRequest,
+			fmt.Sprintf("订单支付积分超出上限：实付 %s 元 × %d 积分/元 = %d，超过上限 %d",
+				payMoney, perYuan, points, int64(math.MaxInt32)))
+	}
+	return int(points), nil
+}
 
 // ValidatePointBizType 校验积分流水业务类型 ∈ 三类枚举（spec §3.1）。
 func ValidatePointBizType(bizType string) error {

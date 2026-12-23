@@ -7,6 +7,7 @@
       :api="pageApi"
       perm-prefix="mall:trade"
       title="交易订单"
+      @reset="onReset"
       @row-click="openDetail"
     >
       <template #toolbar>
@@ -40,10 +41,24 @@
       </template>
       <template #actions="{ row }">
         <el-button v-if="canQuery" link type="primary" @click.stop="openDetail(row)">详情</el-button>
-        <el-button v-if="canCancel && row.status === 0" link type="danger" @click.stop="doCancel(row)">
+        <el-button
+          v-if="canCancel && row.status === 0"
+          link
+          type="danger"
+          :loading="actionSubmitting?.id === row.id && actionSubmitting?.action === 'cancel'"
+          :disabled="!!actionSubmitting"
+          @click.stop="doCancel(row)"
+        >
           取消
         </el-button>
-        <el-button v-if="canComplete && row.status === 10" link type="success" @click.stop="doComplete(row)">
+        <el-button
+          v-if="canComplete && row.status === 10"
+          link
+          type="success"
+          :loading="actionSubmitting?.id === row.id && actionSubmitting?.action === 'complete'"
+          :disabled="!!actionSubmitting"
+          @click.stop="doComplete(row)"
+        >
           完成
         </el-button>
         <el-button v-if="canUpdate" link type="warning" @click.stop="openRemark(row)">备注</el-button>
@@ -218,6 +233,13 @@ function withTimeRange(params: any) {
 }
 const pageApi = { page: (params: any) => pageTradeOrders(withTimeRange(params)) }
 
+// ProTable 内置重置会清理 searchItems、触发 reset 通知并回第一页重查：
+// 监听 reset 清空工具栏里的时间区间（通知在重载前同步发出，因此随后的
+// 重新查询按无时间区间查第一页）。
+function onReset() {
+  timeRange.value = null
+}
+
 // 导出参数：复用列表筛选 + 时间区间（分页参数与空值由 ExcelActions 剔除）。
 function exportParams() {
   return withTimeRange(tableRef.value?.query || {})
@@ -243,22 +265,40 @@ function propsText(raw: any) {
 
 // ---------- 取消 / 完成（行内确认，服务端状态机兜底 409） ----------
 
+// 提交中锁：确认框打开或请求进行中时屏蔽二次触发，防止双击重复调用。
+const actionSubmitting = ref<{ id: number; action: 'cancel' | 'complete' } | null>(null)
+
 async function doCancel(row: any) {
-  await ElMessageBox.confirm(`确认取消订单 ${row.no}？库存将回补。`, '取消订单', {
-    type: 'warning',
-  })
-  await cancelTradeOrder(row.id)
-  ElMessage.success('订单已取消')
-  tableRef.value?.reload()
+  if (actionSubmitting.value) return
+  actionSubmitting.value = { id: row.id, action: 'cancel' }
+  try {
+    // 点击「取消」/关闭确认框会 reject，捕获后静默返回，不产生未处理异常。
+    const confirmed = await ElMessageBox.confirm(`确认取消订单 ${row.no}？库存将回补。`, '取消订单', {
+      type: 'warning',
+    }).catch(() => false)
+    if (!confirmed) return
+    await cancelTradeOrder(row.id)
+    ElMessage.success('订单已取消')
+    tableRef.value?.reload()
+  } finally {
+    actionSubmitting.value = null
+  }
 }
 
 async function doComplete(row: any) {
-  await ElMessageBox.confirm(`确认将订单 ${row.no} 标记为已完成？`, '完成订单', {
-    type: 'success',
-  })
-  await completeTradeOrder(row.id)
-  ElMessage.success('订单已完成')
-  tableRef.value?.reload()
+  if (actionSubmitting.value) return
+  actionSubmitting.value = { id: row.id, action: 'complete' }
+  try {
+    const confirmed = await ElMessageBox.confirm(`确认将订单 ${row.no} 标记为已完成？`, '完成订单', {
+      type: 'success',
+    }).catch(() => false)
+    if (!confirmed) return
+    await completeTradeOrder(row.id)
+    ElMessage.success('订单已完成')
+    tableRef.value?.reload()
+  } finally {
+    actionSubmitting.value = null
+  }
 }
 
 // ---------- 管理员备注 ----------

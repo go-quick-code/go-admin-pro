@@ -77,12 +77,13 @@ func (h *Handler) RegisterProtected(rg *gin.RouterGroup) {
 	product.POST("/property/value", h.perm("mall:property:create"), h.CreatePropertyValue)
 	product.PUT("/property/value", h.perm("mall:property:update"), h.UpdatePropertyValue)
 	product.DELETE("/property/value/:id", h.perm("mall:property:delete"), h.DeletePropertyValue)
-	// SPU/SKU（issue #177，spec §4）：分页/详情（含 SKU）/创建（SPU+SKU 同
-	// 事务）/更新（SKU 集全量替换）/上下架/删除（订单引用 409 + 级联软删
-	// SKU）。权限码 mall:spu:*（query/create/update/delete 四码，与菜单种子
-	// 914 段一致）；上下架挂 mall:spu:update（状态位更新随更新码，同会员
-	// 停启用口径）。删除守卫（订单引用计数 repo.CountOrdersBySPU，T6 前
-	// 恒 0）与分类/品牌删除守卫（被未删 SPU 引用禁删）在 service 层。
+	// SPU/SKU（issue #177/#191，spec §4）：分页/详情（含 SKU）/创建（SPU+SKU 同
+	// 事务）/更新（稳定 SKU ID 增量保存，全不带 ID 走旧式全量替换）/上下架/
+	// 删除（订单引用 409 + 级联软删 SKU）。权限码 mall:spu:*（query/create/
+	// update/delete 四码，与菜单种子 914 段一致）；上下架挂 mall:spu:update
+	//（状态位更新随更新码，同会员停启用口径）。删除守卫（订单引用计数
+	// repo.CountOrdersBySPU，T6 前恒 0）与分类/品牌删除守卫（被未删 SPU 引用
+	// 禁删）在 service 层。
 	spu := product.Group("/spu")
 	spu.GET("/page", h.perm("mall:spu:query"), h.PageProductSPUs)
 	// 导出挂 mall:spu:export（复用 SPU 列表筛选，按钮 9145，spec §1 第 8 步）。

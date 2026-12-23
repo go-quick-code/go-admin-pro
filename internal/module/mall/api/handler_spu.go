@@ -52,7 +52,8 @@ func (h *Handler) CreateProductSPU(c *gin.Context) {
 	response.OK(c, row)
 }
 
-// UpdateProductSPU 修改 SPU（id 在 body；字段全量覆盖 + SKU 集全量替换）。
+// UpdateProductSPU 修改 SPU（id 在 body；字段全量覆盖 + SKU 集按可选 ID 增量
+// 保存，全部不带 ID 走旧式全量替换）。
 func (h *Handler) UpdateProductSPU(c *gin.Context) {
 	var req dto.SPUUpdateReq
 	if !bindJSON(c, &req) {

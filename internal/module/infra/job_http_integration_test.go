@@ -208,3 +208,84 @@ func insertJobForTenant(t *testing.T, env *testutil.IntegrationEnv, tenantID int
 		t.Fatalf("插入租户 %d 任务: %v", tenantID, err)
 	}
 }
+
+// TestIntegrationJobHandlerNameImmutable 定时任务处理器名创建后不可修改
+// （spec §5.7）：更新接口请求的 handlerName 与存量不一致 → 400，任务行不变；
+// 提交相同 handlerName 时其余可改字段（名称/参数/cron/重试/启停/备注）照旧保存。
+func TestIntegrationJobHandlerNameImmutable(t *testing.T) {
+	env := testutil.NewIntegrationEnv(t)
+	admin := env.Login(t, "admin", "123456")
+
+	status, api := env.Request(t, http.MethodPost, "/infra/job", admin, map[string]any{
+		"name": "处理器不可变测试任务", "handlerName": "demoJob",
+		"handlerParam": "before", "cronExpression": "0 */5 * * * *",
+		"retryCount": 1, "status": 1, "remark": "before",
+	})
+	if status != http.StatusOK || api.Code != 0 {
+		t.Fatalf("创建任务：HTTP %d code %d msg %q，期望成功", status, api.Code, api.Msg)
+	}
+	jobID := findJobID(t, env, admin, "处理器不可变测试任务")
+
+	// 修改 handlerName（同为已注册处理器）→ 400，且不落库。
+	status, api = env.Request(t, http.MethodPut, "/infra/job", admin, map[string]any{
+		"id": jobID, "name": "处理器不可变测试任务", "handlerName": systemJobHandler,
+		"handlerParam": "before", "cronExpression": "0 */5 * * * *",
+		"retryCount": 1, "status": 1, "remark": "before",
+	})
+	if status != http.StatusBadRequest {
+		t.Fatalf("修改 handlerName：HTTP %d code %d msg %q，期望 400", status, api.Code, api.Msg)
+	}
+	if !strings.Contains(api.Msg, "不可修改") || !strings.Contains(api.Msg, systemJobHandler) ||
+		!strings.Contains(api.Msg, "demoJob") {
+		t.Fatalf("修改 handlerName 文案应说明不可修改并带提交值与存量值，实际 %q", api.Msg)
+	}
+	status, api = env.Request(t, http.MethodGet, fmt.Sprintf("/infra/job/%d", jobID), admin, nil)
+	if status != http.StatusOK || api.Code != 0 {
+		t.Fatalf("读取任务：HTTP %d code %d msg %q", status, api.Code, api.Msg)
+	}
+	var unchanged struct {
+		HandlerName string `json:"handlerName"`
+		Name        string `json:"name"`
+	}
+	if err := json.Unmarshal(api.Data, &unchanged); err != nil {
+		t.Fatalf("解析任务详情: %v（data=%s）", err, string(api.Data))
+	}
+	if unchanged.HandlerName != "demoJob" || unchanged.Name != "处理器不可变测试任务" {
+		t.Fatalf("失败的更新不应修改任务行：%+v", unchanged)
+	}
+
+	// 提交相同 handlerName，其余可改字段均变更 → 成功保存。
+	status, api = env.Request(t, http.MethodPut, "/infra/job", admin, map[string]any{
+		"id": jobID, "name": "处理器不可变测试任务（已改）", "handlerName": "demoJob",
+		"handlerParam": "after", "cronExpression": "0 */10 * * * *",
+		"retryCount": 3, "status": 0, "remark": "after",
+	})
+	if status != http.StatusOK || api.Code != 0 {
+		t.Fatalf("同值 handlerName 更新：HTTP %d code %d msg %q，期望成功", status, api.Code, api.Msg)
+	}
+	status, api = env.Request(t, http.MethodGet, fmt.Sprintf("/infra/job/%d", jobID), admin, nil)
+	if status != http.StatusOK || api.Code != 0 {
+		t.Fatalf("读取任务：HTTP %d code %d msg %q", status, api.Code, api.Msg)
+	}
+	var updated struct {
+		HandlerName    string `json:"handlerName"`
+		Name           string `json:"name"`
+		HandlerParam   string `json:"handlerParam"`
+		CronExpression string `json:"cronExpression"`
+		RetryCount     int    `json:"retryCount"`
+		Status         int8   `json:"status"`
+		Remark         string `json:"remark"`
+	}
+	if err := json.Unmarshal(api.Data, &updated); err != nil {
+		t.Fatalf("解析任务详情: %v（data=%s）", err, string(api.Data))
+	}
+	if updated.HandlerName != "demoJob" ||
+		updated.Name != "处理器不可变测试任务（已改）" ||
+		updated.HandlerParam != "after" ||
+		updated.CronExpression != "0 */10 * * * *" ||
+		updated.RetryCount != 3 ||
+		updated.Status != 0 ||
+		updated.Remark != "after" {
+		t.Fatalf("同值 handlerName 更新应保存其余字段：%+v", updated)
+	}
+}

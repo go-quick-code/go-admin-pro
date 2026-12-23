@@ -3,9 +3,7 @@ package service
 import (
 	"context"
 	"errors"
-	"fmt"
 	"log/slog"
-	"math"
 	"strings"
 
 	"github.com/go-quick-code/go-admin-pro/internal/module/mall/dto"
@@ -17,7 +15,6 @@ import (
 	payservice "github.com/go-quick-code/go-admin-pro/internal/module/pay/service"
 	"github.com/go-quick-code/go-admin-pro/internal/module/pay/service/channel"
 	"github.com/go-quick-code/go-admin-pro/internal/pkg/authn"
-	"github.com/go-quick-code/go-admin-pro/internal/pkg/money"
 	"github.com/go-quick-code/go-admin-pro/internal/pkg/tenant"
 	"github.com/go-quick-code/go-admin-pro/internal/pkg/xerr"
 )
@@ -42,7 +39,9 @@ import (
 //  3. 支付成功联动（HandlePaySuccess，app.go 装配期
 //     paySvc.SetOrderSuccessHandler 注册）：与 pay 订单认领同一事务内置
 //     mall 订单 10 已支付 + pay 四列 + 积分按实付入账（唯一入账入口的事务
-//     内核 applyPointChangeTx），任一失败整体回滚——wallet 渠道扣款随事务
+//     内核 applyPointChangeTx），任一失败整体回滚（issue #189 例外：奖励
+//     积分计算溢出或会员积分余额累加溢出为可跳过哨兵错误——告警后跳过该
+//     笔积分奖励，订单照常已支付、支付认领提交）——wallet 渠道扣款随事务
 //     回滚自动返还，mock/真实渠道为外部资金由 pay 超时关单 job 收口。
 //
 // 取消联动口径（spec §3.4/主会话裁决）：C 端取消（AppCancelOrder）不动
@@ -359,6 +358,13 @@ func (s *Service) orderSubject(ctx context.Context, orderID int64) string {
 //     point_per_yuan 配置（行缺失默认 1）× 实付整数元（分位舍去——积分是
 //     int，¥19.90 按 19 元入账；实付不足 1 元不入账，0 变动被入口拒绝，
 //     跳过即幂等口径）。biz=order_pay、biz_id=订单 ID。
+//     积分溢出降级（issue #189）：奖励计算溢出的哨兵
+//     ErrOrderPayPointsOverflow 或会员余额累加的哨兵 ErrPointBalanceOverflow
+//     只告警并跳过该笔积分流水（不写流水、不改余额），联动返回 nil（订单
+//     已支付与支付认领同事务提交）；会员不存在/配置读取失败/数据库错误等
+//     其它错误仍返回并回滚整笔认领。
+//  5. 错误文案（issue #189）：返回给支付调用方的所有错误均为通用业务文案，
+//     不含 SO 订单号；订单号只写服务端日志。
 //
 // 事务归属（本票最关键的正确性点）：mall 不可在 pay 事务外另开事务（那会
 // 失去原子性），积分入账不走 ApplyPointChange（它用 mall repo 自己的 db 开
@@ -375,6 +381,8 @@ func (s *Service) HandlePaySuccess(ctx context.Context, tx *payrepo.Repository, 
 	mallTx := mallrepo.New(tx.DB())
 	mallOrder, err := mallTx.FindOrderByNo(ctx, order.MerchantOrderID)
 	if err != nil {
+		slog.Warn("mall 支付联动查询订单失败",
+			"orderNo", order.MerchantOrderID, "payOrderNo", order.No, "err", err)
 		return err
 	}
 	if mallOrder == nil {
@@ -387,34 +395,60 @@ func (s *Service) HandlePaySuccess(ctx context.Context, tx *payrepo.Repository, 
 	// ——mall→pay 单向依赖的既有 repo 消费面）。
 	app, err := tx.FindAppByID(ctx, order.AppID)
 	if err != nil {
+		slog.Warn("mall 支付联动查询支付应用失败",
+			"orderNo", mallOrder.No, "payOrderNo", order.No, "appID", order.AppID, "err", err)
 		return err
 	}
 	if app == nil || app.AppKey != MallPayAppKey {
-		return xerr.Conflict("支付单不属于商城应用，支付联动中止：" + order.MerchantOrderID)
+		slog.Warn("mall 支付联动中止：支付单不属于商城应用",
+			"orderNo", mallOrder.No, "payOrderNo", order.No, "appID", order.AppID)
+		return xerr.Conflict("支付单不属于商城应用，支付联动中止")
 	}
 	if order.Price.Cents() != mallOrder.PayMoney.Cents() {
-		return xerr.Conflict("支付单金额与商城订单实付不一致，支付联动中止：" + mallOrder.No)
+		slog.Warn("mall 支付联动中止：支付单金额与商城订单实付不一致",
+			"orderNo", mallOrder.No, "payOrderNo", order.No,
+			"payPrice", order.Price, "orderPayMoney", mallOrder.PayMoney)
+		return xerr.Conflict("支付单金额与商城订单实付不一致，支付联动中止")
 	}
 	// 守卫（步骤 2）：非待支付一律拒绝联动、整笔回滚（语义见函数头）。
 	if mallOrder.Status != model.TradeOrderStatusPending {
-		return xerr.Conflict("订单状态已变更，支付联动中止：" + mallOrder.No)
+		slog.Warn("mall 支付联动中止：订单状态已变更",
+			"orderNo", mallOrder.No, "orderStatus", mallOrder.Status)
+		return xerr.Conflict("订单状态已变更，支付联动中止")
 	}
 	payTime := s.businessNow()
 	rows, err := mallTx.ClaimOrderPaid(ctx, tenantID, mallOrder.ID, order.ID, order.No, ext.ChannelCode, payTime)
 	if err != nil {
+		slog.Warn("mall 支付联动认领订单已支付失败",
+			"orderNo", mallOrder.No, "memberID", mallOrder.UserID, "err", err)
 		return err
 	}
 	if rows == 0 {
 		// 读守卫与条件 UPDATE 之间的并发状态变更：同守卫语义回滚。
-		return xerr.Conflict("订单状态已变更，支付联动中止：" + mallOrder.No)
+		slog.Warn("mall 支付联动中止：订单状态已变更（认领 0 行）",
+			"orderNo", mallOrder.No, "memberID", mallOrder.UserID)
+		return xerr.Conflict("订单状态已变更，支付联动中止")
 	}
 	// 积分按实付入账（步骤 4）：同一事务、唯一入账入口内核。
 	perYuan, err := s.pointPerYuanInTx(ctx, mallTx, tenantID)
 	if err != nil {
+		slog.Warn("mall 支付联动读取积分配置失败",
+			"orderNo", mallOrder.No, "memberID", mallOrder.UserID, "err", err)
 		return err
 	}
-	points, err := orderPayPoints(mallOrder.PayMoney, perYuan)
+	points, err := OrderPayPoints(mallOrder.PayMoney, perYuan)
 	if err != nil {
+		if errors.Is(err, ErrOrderPayPointsOverflow) {
+			// 可跳过溢出（spec §2）：记录告警并跳过该笔积分奖励——订单已置
+			// 已支付与支付认领同事务提交，不写积分流水、不改余额。
+			slog.Warn("mall 支付联动跳过积分入账：订单奖励积分计算溢出",
+				"orderNo", mallOrder.No, "orderId", mallOrder.ID, "memberID", mallOrder.UserID,
+				"payMoney", mallOrder.PayMoney, "pointPerYuan", perYuan, "err", err)
+			return nil
+		}
+		slog.Warn("mall 支付联动计算订单奖励积分失败",
+			"orderNo", mallOrder.No, "memberID", mallOrder.UserID,
+			"payMoney", mallOrder.PayMoney, "pointPerYuan", perYuan, "err", err)
 		return err
 	}
 	if points == 0 {
@@ -429,7 +463,21 @@ func (s *Service) HandlePaySuccess(ctx context.Context, tx *payrepo.Repository, 
 		Point:   points,
 		Remark:  "订单支付：" + mallOrder.No,
 	})
-	return err
+	if err != nil {
+		if errors.Is(err, ErrPointBalanceOverflow) {
+			// 可跳过溢出（spec §2）：记录告警并跳过该笔积分奖励——订单已置
+			// 已支付与支付认领同事务提交，不写积分流水、不改余额。
+			slog.Warn("mall 支付联动跳过积分入账：会员积分余额累加溢出",
+				"orderNo", mallOrder.No, "orderId", mallOrder.ID, "memberID", mallOrder.UserID,
+				"payMoney", mallOrder.PayMoney, "point", points, "err", err)
+			return nil
+		}
+		slog.Warn("mall 支付联动积分入账失败",
+			"orderNo", mallOrder.No, "memberID", mallOrder.UserID,
+			"payMoney", mallOrder.PayMoney, "point", points, "err", err)
+		return err
+	}
+	return nil
 }
 
 // pointPerYuanInTx 读租户积分兑换比例（事务内裸读，显式租户参数）：行缺失
@@ -445,29 +493,4 @@ func (s *Service) pointPerYuanInTx(ctx context.Context, tx *mallrepo.Repository,
 		return 1, nil
 	}
 	return cur.PointPerYuan, nil
-}
-
-// orderPayPoints 计算支付入账积分：实付金额整数元 × point_per_yuan（分位
-// 舍去，向零取整——积分是 int，负实付不可能出现：pay_money 服务端定为
-// item − discount + postage 的非负结果）。perYuan ≤ 0 或实付不足 1 元 → 0。
-// 乘法以 int64 计算并用除法防溢出，结果须落在积分列 int（signed 32-bit）
-// 上限内，越界返回 400（配置上界 MaxPointPerYuan 外，超大实付仍可能触发）。
-func orderPayPoints(payMoney money.Money, perYuan int) (int, error) {
-	if perYuan <= 0 {
-		return 0, nil
-	}
-	yuan := payMoney.Cents() / 100
-	if yuan <= 0 {
-		return 0, nil
-	}
-	if int64(perYuan) > math.MaxInt64/yuan {
-		return 0, xerr.BadRequest(fmt.Sprintf("订单支付积分计算溢出：实付 %s 元 × %d 积分/元",
-			payMoney, perYuan))
-	}
-	points := yuan * int64(perYuan)
-	if points > math.MaxInt32 {
-		return 0, xerr.BadRequest(fmt.Sprintf("订单支付积分超出上限：实付 %s 元 × %d 积分/元 = %d，超过上限 %d",
-			payMoney, perYuan, points, int64(math.MaxInt32)))
-	}
-	return int(points), nil
 }
